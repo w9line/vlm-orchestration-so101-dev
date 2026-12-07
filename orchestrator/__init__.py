@@ -4,8 +4,10 @@ from __future__ import annotations
 from .contracts import (
     Decision,
     ErrorInfo,
+    FrameUnavailableError,
     Goal,
     Planner,
+    PlannerTransportError,
     RobotPlugin,
     RunLimits,
     RunResult,
@@ -21,8 +23,10 @@ from .loop import run
 __all__ = [
     "Decision",
     "ErrorInfo",
+    "FrameUnavailableError",
     "Goal",
     "Planner",
+    "PlannerTransportError",
     "RobotPlugin",
     "RunLimits",
     "RunResult",

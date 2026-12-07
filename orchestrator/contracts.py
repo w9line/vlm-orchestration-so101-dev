@@ -6,9 +6,10 @@ import re
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal, Protocol, runtime_checkable
 
-CONTRACT_VERSION = "0.1"
+CONTRACT_VERSION = "0.2"
 PINNED_ORACLE_BACKEND_SHA = "234b1404f5febf08d888aa3992957b3b0c68f4e1"
 DEFAULT_ALLOWED_MOTION_TOOLS: tuple[str, ...] = ("pick", "place")
+_STOP_REASON_RE = re.compile(r"^[a-z][a-z0-9_]{1,63}$")
 
 
 class ToolValidationError(ValueError):
@@ -18,6 +19,23 @@ class ToolValidationError(ValueError):
         super().__init__(message)
         self.code = code
         self.message = message
+
+
+class PlannerTransportError(RuntimeError):
+    """Raised when an external planner API fails at transport/HTTP/timeout level (not format error)."""
+
+    def __init__(self, code: str = "vlm_transport_error", message: str = "planner transport failed") -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class FrameUnavailableError(RuntimeError):
+    """Raised when a required camera frame is unavailable in front/wrist VLM mode."""
+
+    def __init__(self, camera: str) -> None:
+        super().__init__(f"camera frame unavailable: {camera}")
+        self.camera = camera
+        self.code = "frame_unavailable"
 
 
 @dataclass(frozen=True)
@@ -122,12 +140,27 @@ class Decision:
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "Decision":
         if not isinstance(raw, dict):
-            raise ValueError("decision payload must be a dict")
+            raise ValueError("decision payload must be a JSON object")
         dtype = raw.get("type")
         if dtype == "tool_call":
-            return cls.tool_call(tool=raw.get("tool", ""), arguments=raw.get("arguments", {}))
+            expected_keys = {"type", "tool", "arguments"}
+            if set(raw.keys()) != expected_keys:
+                raise ValueError("tool_call decision must contain exact keys: type, tool, arguments")
+            tool = raw["tool"]
+            arguments = raw["arguments"]
+            if not isinstance(tool, str) or not tool:
+                raise ValueError("tool_call.tool must be a nonempty string")
+            if not isinstance(arguments, dict):
+                raise ValueError("tool_call.arguments must be a JSON object")
+            return cls(type="tool_call", tool=tool, arguments=dict(arguments))
         if dtype == "stop":
-            return cls.stop(reason=str(raw.get("reason", "")))
+            expected_keys = {"type", "reason"}
+            if set(raw.keys()) != expected_keys:
+                raise ValueError("stop decision must contain exact keys: type, reason")
+            reason = raw["reason"]
+            if not isinstance(reason, str) or not _STOP_REASON_RE.fullmatch(reason):
+                raise ValueError("stop.reason must be a snake_case string code")
+            return cls(type="stop", reason=reason)
         raise ValueError(f"unsupported decision type: {dtype!r}")
 
     def as_tool_call(self) -> ToolCall:

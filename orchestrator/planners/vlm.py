@@ -12,7 +12,7 @@ import zlib
 from dataclasses import dataclass
 from typing import Any, Callable, Literal
 
-from ..contracts import Decision, StepContext
+from ..contracts import Decision, FrameUnavailableError, PlannerTransportError, StepContext
 
 DEFAULT_MTR_MODEL = "deepseek-v4.1-flash"
 DEFAULT_LOCAL_QWEN_URL = "http://127.0.0.1:8080/v1"
@@ -217,24 +217,30 @@ class VLMPlanner:
 
         text_block = json.dumps(user_payload, ensure_ascii=False)
 
-        if self.config.frame_mode != "none" and self._frame_provider is not None:
+        if self.config.frame_mode != "none":
+            if self._frame_provider is None:
+                raise FrameUnavailableError(self.config.frame_mode)
             frame = self._frame_provider(self.config.frame_mode)
-            if isinstance(frame, dict) and frame.get("encoding") == "rgb8/base64":
+            if not isinstance(frame, dict) or frame.get("encoding") != "rgb8/base64":
+                raise FrameUnavailableError(self.config.frame_mode)
+            try:
                 data_url = encode_rgb8_base64_to_png_data_url(
                     rgb_b64=frame["data_base64"],
                     width=int(frame["width"]),
                     height=int(frame["height"]),
                 )
-                return [
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": text_block},
-                            {"type": "image_url", "image_url": {"url": data_url}},
-                        ],
-                    },
-                ]
+            except Exception as exc:  # noqa: BLE001
+                raise FrameUnavailableError(self.config.frame_mode) from exc
+            return [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": text_block},
+                        {"type": "image_url", "image_url": {"url": data_url}},
+                    ],
+                },
+            ]
 
         return [
             {"role": "system", "content": SYSTEM_PROMPT},
@@ -243,13 +249,21 @@ class VLMPlanner:
 
     def choose(self, context: StepContext) -> Decision:
         url = f"{self.config.base_url.rstrip('/')}/chat/completions"
+        messages = self.build_messages(context)
         payload: dict[str, Any] = {
             "model": self.config.model,
-            "messages": self.build_messages(context),
+            "messages": messages,
             "temperature": self.config.temperature,
             "max_tokens": self.config.max_tokens,
         }
-        response = self._transport(url, payload, self._headers(), self.config.timeout_s)
+        try:
+            response = self._transport(url, payload, self._headers(), self.config.timeout_s)
+        except (urllib.error.URLError, TimeoutError, OSError, PlannerTransportError) as exc:
+            if isinstance(exc, PlannerTransportError):
+                raise
+            raise PlannerTransportError("vlm_transport_error", f"{type(exc).__name__}") from exc
+        if not isinstance(response, dict):
+            raise PlannerTransportError("vlm_transport_error", "non-object transport response")
         choices = response.get("choices")
         if not isinstance(choices, list) or not choices:
             raise ValueError("VLM response missing choices")

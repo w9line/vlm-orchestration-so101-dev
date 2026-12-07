@@ -1,6 +1,6 @@
 # Контракты оркестратора и плагинов (`docs/CONTRACTS.md`)
 
-Версия контракта оркестратора: `0.1`
+Версия контракта оркестратора: `0.2`
 Зафиксированная ревизия симулятора (`so101-oracle-backend`): `234b1404f5febf08d888aa3992957b3b0c68f4e1`
 
 ## 1. Порты (`orchestrator/contracts.py`)
@@ -30,17 +30,20 @@
 {"type": "stop", "reason": "ambiguous_goal"}
 ```
 
-## 3. Разрешённые инструменты MVP
+## 3. Разрешённые инструменты и пред-проверки перед dispatch
 - Планировщик получает только движущие команды из динамического реестра: `pick`, `place`.
-- `observe`, `verify` и (в будущем) `get_frame` вызываются **самим оркестратором**, а не планировщиком.
-- Неизвестные инструменты, лишние поля (`additionalProperties: false`) и неверные типы блокируются валидатором **до вызова `plugin.invoke_tool`**.
+- `observe`, `verify` и `get_frame` вызываются **самим оркестратором**, а не планировщиком.
+- До вызова `plugin.invoke_tool` оркестратор проверяет три слоя защиты:
+  1. **Строгий формат `Decision`:** точный набор ключей (`type`, `tool`, `arguments` как JSON-объект для `tool_call`; `type`, `reason` в `snake_case` для `stop`).
+  2. **JSON-Schema валидация:** неизвестные инструменты, лишние поля (`additionalProperties: false`) и неверные типы блокируются до dispatch.
+  3. **Инварианты состояния сцены (`_validate_state_preconditions`):** обязательное наличие `gripper`, `held_object_id`, `objects`; запрет `pick` при занятом захвате или постороннем/отсутствующем ID; запрет `place` при пустом захвате, с посторонним предметом или неверным назначением; повторная проверка дедлайна `timeout_s` непосредственно перед движением.
 
-## 4. Критерий успеха (`verify`)
+## 4. Критерий успеха (`verify`) и семантика захвата
 Цель считается достигнутой **только** если одновременно выполнены 4 условия:
-1. Внешний вызов `verify` завершился успешно (`ToolResult.success == True`).
+1. Внешний вызов `verify` завершился успешно (`ToolResult.success == True`). При отказе `verify` движение останавливается (`reason="verify_failed"`).
 2. Внутренний предикат истинен (`ToolResult.output["success"] is True`).
 3. Статус предиката равен `"satisfied"` (статус `"unknown"` сохраняется в журнале и **никогда** не засчитывается).
-4. По свежему `observe` захват освобождён (`held_object_id is None` и `gripper != "holding"`). *(Примечание по `so101-oracle-backend@234b140`: при `10 < open_pct < 60` без удерживаемого объекта симулятор возвращает `gripper="unknown"`, что является стартовым полуоткрытым состоянием губок, а не ошибкой сенсора; фактическое удержание всегда определяется через `held_object_id` и `gripper == "holding"`.)*
+4. **Подтверждённое освобождение захвата:** в свежем `observe` явно присутствуют поля `gripper` и `held_object_id`, причём `held_object_id is None` и `gripper in {"open", "closed"}`. *(Разделение для `so101-oracle-backend@234b140`, согласовать с Владом: на старте после `reset()` допускается первый `pick` при `gripper="unknown"` и явном `held_object_id=None`, но `gripper="unknown"` никогда не засчитывается как `gripper_released=true`.)*
 
 Пример составного предиката переноса:
 ```json
@@ -59,7 +62,8 @@
 - Физический или синтетический сбой (`GRASP_FAILED`, `OBJECT_LOST`) расходует попытку; оркестратор обязан получить свежее `observe` и передать его планировщику. Если свежее `observe` недоступно — завершение с причиной `backend_unavailable`.
 - Запланированная остановка планировщика (`ambiguous_goal`, `target_not_found`, `gripper_occupied_other_object`) и исчерпание бюджета (`action_budget_exhausted`, `pick_budget_exhausted`) фиксируются разными причинами.
 - Источник сбоя явно маркируется в поле `fault_source` (например, `"injected_adapter_fault"` для синтетического отказа интерфейса).
-- **Безопасность журнала:** в JSONL пишутся только структурированные метаданные, команды, статусы, коды ошибок, тайминги и компактное наблюдение (без base64-кадров и секретов).
+- **Безопасность журнала (белый список полей):** в JSONL пишутся только валидированные коды, команды, статусы, тайминги, `fault_source` и компактное наблюдение. Сырые `str(exc)`, `ErrorInfo.message`, произвольные `ErrorInfo.details`, полные отклонённые решения, base64-кадры и секреты никогда не сериализуются.
+- **Разделение причин остановки:** `goal_satisfied`, `verify_failed`, `non_retryable_action_error`, `action_execution_error`, `invalid_state_precondition`, `unknown_tool`, `invalid_arguments`, `action_budget_exhausted`, `pick_budget_exhausted`, `timeout_exceeded`, `backend_unavailable`, `frame_unavailable`, `vlm_transport_error`, а также `snake_case` причины запланированной остановки планировщика.
 
 ## 6. VLM-планировщик (`orchestrator/planners/vlm.py`)
 - OpenAI-совместимый последовательный клиент Chat Completions без внешних HTTP/imaging зависимостей (встроенный stdlib-кодер `rgb8/base64` → PNG `data:image/png;base64,...`).
