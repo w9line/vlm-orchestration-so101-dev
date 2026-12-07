@@ -1,0 +1,55 @@
+# === Secrets ===
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+credentials*.json
+client_secret*.json
+token.json
+service-account*.json
+*.session
+*.session-journal
+secrets.*
+
+# === OS ===
+.DS_Store
+._*
+Thumbs.db
+Desktop.ini
+
+# === IDE ===
+.vscode/
+.idea/
+
+# === Python ===
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+*.egg-info/
+
+# === AI / Models ===
+*.pt
+*.pth
+*.onnx
+*.engine
+*.trt
+*.safetensors
+*.ckpt
+*.gguf
+*.weights
+
+# === Logs & local traces ===
+*.log
+logs/
+*.sqlite
+*.db
+artifacts/local/
