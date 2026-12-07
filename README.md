@@ -1,1 +1,73 @@
 # vlm-orchestration-so101-dev
+
+VLM-ready bounded agent loop and swappable plugin adapters for the SO-101 manipulation case (**Импульс ИИ 5.0 · команда «Яндекс»**).
+
+## Features
+- **Bounded agent loop (`orchestrator/loop.py`):** `observe → verify → plan → validate (JSON Schema + scene preconditions + deadline) → act → observe → verify` with structured JSONL traces (strict field allowlist, no raw frames or secrets).
+- **Swappable plugins (`plugins/`):**
+  - `MockOraclePlugin` (`plugins/mock.py`) — dependency-free stub for fast offline unit tests.
+  - `OraclePluginAdapter` (`plugins/oracle.py`) — real MuJoCo simulator adapter pinned to `so101-oracle-backend@234b1404f5febf08d888aa3992957b3b0c68f4e1`.
+  - `SyntheticFirstGraspFaultPlugin` (`injected_adapter_fault`) — explicit synthetic first-`GRASP_FAILED` wrapper for recovery verification.
+- **Swappable planners (`orchestrator/planners/`):**
+  - `DeterministicPlanner` — rule-based baseline operating on the same `StepContext` as VLM.
+  - `VLMPlanner` — sequential OpenAI-compatible Chat Completions client supporting `deepseek-v4.1-flash` (MTR via `MTR_BASE_URL` / `MTR_API_KEY`) and local fallback `qwen4-35b-a3b-uncensored` (`http://127.0.0.1:8080/v1`), with stdlib `rgb8/base64 → PNG` frame encoding.
+- **Team-ready AI docs:** [AGENTS.md](AGENTS.md), [docs/CONTRACTS.md](docs/CONTRACTS.md), [docs/STATUS.md](docs/STATUS.md).
+
+## Tech Stack
+- Python `>=3.12` (verified on `3.12.10` / Windows)
+- `pytest` (fast offline unit suite: **28/28 passed**)
+- `so101-oracle-backend` @ `234b140` + `mujoco 4.1.0` (full suite: **30/30 passed**)
+
+## Getting Started (Windows PowerShell)
+
+> **Important (Windows LF rule):** always clone with `core.autocrlf=false` so MuJoCo XML asset byte lengths stay intact.
+
+```powershell
+git clone -c core.autocrlf=false https://github.com/w9line/vlm-orchestration-so101-dev.git
+cd vlm-orchestration-so101-dev
+git checkout feat/oracle-agent-loop
+
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip pytest
+.\.venv\Scripts\python.exe -m pip install -e . --no-deps
+```
+
+### Fast offline tests (no MuJoCo, API, or network)
+```powershell
+.\.venv\Scripts\pytest.exe -v -m "not mujoco"
+```
+
+### MuJoCo integration tests & seed-0 CLI traces
+Install the pinned simulator backend from an LF checkout:
+```powershell
+git clone -c core.autocrlf=false https://github.com/w9line/so101-oracle-backend.git ..\so101-oracle-backend
+git -C ..\so101-oracle-backend checkout 234b1404f5febf08d888aa3992957b3b0c68f4e1
+.\.venv\Scripts\python.exe -m pip install ..\so101-oracle-backend
+```
+
+Run the full test suite and both seed-0 CLI scenarios:
+```powershell
+.\.venv\Scripts\pytest.exe -v
+
+# 1. Nominal transfer (red_cube_01 -> left, seed=0)
+.\.venv\Scripts\python.exe -m orchestrator.cli --instruction "Move red_cube_01 to left" --backend oracle --seed 0 --trace-out artifacts/traces/seed0_nominal_transfer.jsonl
+
+# 2. Synthetic first GRASP_FAILED (injected_adapter_fault) + bounded recovery
+.\.venv\Scripts\python.exe -m orchestrator.cli --instruction "Move red_cube_01 to left" --backend oracle-fault --seed 0 --trace-out artifacts/traces/seed0_injected_fault_recovery.jsonl
+```
+
+## Configuration (Live VLM)
+Copy `.env.example` to `.env` (never commit `.env` or API keys) or export environment variables locally:
+
+```powershell
+# MTR (DeepSeek-V4.1-Flash, 100 req/day limit, sequential client)
+$env:MTR_BASE_URL = "<your-mtr-base-url>"
+$env:MTR_API_KEY  = "<your-mtr-api-key>"
+.\.venv\Scripts\python.exe -m orchestrator.vlm_smoke --profile mtr --frame-mode front --seed 0
+
+# Local fallback (Qwen4-35B-A3B via SSH tunnel on 127.0.0.1:8080)
+.\.venv\Scripts\python.exe -m orchestrator.vlm_smoke --profile local_qwen --frame-mode front --seed 0
+```
+
+## Repository Map & Team Ownership
+See [AGENTS.md](AGENTS.md) for path ownership across all 4 team members, [docs/CONTRACTS.md](docs/CONTRACTS.md) for plugin/planner contracts, and [docs/STATUS.md](docs/STATUS.md) for current milestone status and open items.
