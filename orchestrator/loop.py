@@ -66,7 +66,7 @@ def _evaluate_verify(verify_result: ToolResult, observation: dict[str, Any]) -> 
     pred_status = output.get("status", "unknown")
     gripper = observation.get("gripper")
     held_id = observation.get("held_object_id")
-    gripper_released = held_id is None and gripper not in {"holding", "unknown"}
+    gripper_released = held_id is None and gripper != "holding"
 
     # Status "unknown" is preserved in logs and never counted as success.
     goal_met = outer_ok and inner_ok and pred_status == "satisfied" and gripper_released

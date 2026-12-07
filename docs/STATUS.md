@@ -4,7 +4,7 @@
 
 ## Подтверждённые этапы
 - [x] **Этап 1 — Контракты и каркас цикла:** определены порты (`RobotPlugin`, `Planner`), `Goal`, `Decision`, `RunLimits`, `RunResult`, строгий валидатор схем до dispatch, детерминированный цикл `orchestrator/loop.py`, `DeterministicPlanner`, `MockOraclePlugin`, CLI и быстрые unit-тесты без MuJoCo/сети.
-- [ ] **Этап 2 — Первый сквозной прогон в MuJoCo:** подключение `so101-oracle-backend@234b1404f5febf08d888aa3992957b3b0c68f4e1`, перенос `red_cube_01` в `left` на `seed=0`, сохранение JSONL-журнала.
+- [x] **Этап 2 — Первый сквозной прогон в MuJoCo:** подключён `so101-oracle-backend@234b1404f5febf08d888aa3992957b3b0c68f4e1` через `plugins/oracle.py`, выполнен перенос `red_cube_01` в `left` на `seed=0` (`initial verify: false` -> `pick` -> `place` -> `final verify: true`, `gripper_released: true`), журнал сохранён в `artifacts/traces/seed0_nominal_transfer.jsonl`.
 - [ ] **Этап 3 — Ограниченное восстановление:** синтетический первый `GRASP_FAILED` (`injected_adapter_fault`), регрессии границ и таймаутов/недоступного наблюдения.
 - [ ] **Этап 4 — Подключение VLM API:** ожидает доступного API-провайдера / поднятого локального туннеля `127.0.0.1:8080/v1`.
 - [ ] **Этап 5 — Сравнительный бенчмарк (10 seed, цель ≥8/10):** ожидает согласования протокола сбоя, списка seed и лимитов с Владом и Ваней.

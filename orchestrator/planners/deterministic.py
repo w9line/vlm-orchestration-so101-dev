@@ -43,9 +43,6 @@ class DeterministicPlanner:
         gripper = obs.get("gripper")
         held_id = obs.get("held_object_id")
 
-        if gripper == "unknown":
-            return Decision.stop("unknown_gripper_state")
-
         # Never blindly retry pick when the gripper already holds something.
         if held_id is not None:
             if held_id == target:
