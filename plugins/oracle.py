@@ -69,7 +69,11 @@ class SyntheticFirstGraspFaultPlugin:
                         code="GRASP_FAILED",
                         message="Synthetic first grasp failure (injected_adapter_fault)",
                         retryable=True,
-                        details={"fault_source": self.fault_source, "attempt": self._pick_calls},
+                        details={
+                            "fault_source": self.fault_source,
+                            "synthetic_interface_fault": True,
+                            "attempt": self._pick_calls,
+                        },
                     ),
                 )
         return self._inner.invoke_tool(name, arguments)

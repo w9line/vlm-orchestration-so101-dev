@@ -1,6 +1,0 @@
-WARNING Mon Dec  7 03:25:58 2026: Attaching a spec with an empty prefix may prevent the model from being saved correctly.
-
-WARNING Mon Dec  7 03:26:29 2026: Attaching a spec with an empty prefix may prevent the model from being saved correctly.
-
-WARNING Mon Dec  7 03:26:31 2026: Attaching a spec with an empty prefix may prevent the model from being saved correctly.
-

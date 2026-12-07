@@ -360,6 +360,7 @@ def run(
                 "code": act_res.error.code,
                 "message": act_res.error.message,
                 "retryable": act_res.error.retryable,
+                "details": act_res.error.details,
             }
             if act_res.error
             else None

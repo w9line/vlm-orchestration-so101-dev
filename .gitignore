@@ -49,6 +49,7 @@ dist/
 
 # === Logs & local traces ===
 *.log
+MUJOCO_LOG.TXT
 logs/
 *.sqlite
 *.db

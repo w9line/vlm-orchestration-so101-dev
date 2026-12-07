@@ -28,8 +28,14 @@
 ## Быстрые команды проверки
 ```powershell
 # 1. Быстрые unit-тесты (без MuJoCo, API и сети)
-.\.venv\Scripts\pytest.exe -m "not mujoco"
+.\.venv\Scripts\pytest.exe -v -m "not mujoco"
 
-# 2. Проверка CLI на заглушке
-.\.venv\Scripts\python.exe -m orchestrator.cli --instruction "Move red_cube_01 to left" --backend mock --seed 0
+# 2. Полный набор тестов (включая реальный MuJoCo @ 234b140)
+.\.venv\Scripts\pytest.exe -v
+
+# 3. CLI: штатный перенос на seed=0 в MuJoCo с записью журнала
+.\.venv\Scripts\python.exe -m orchestrator.cli --instruction "Move red_cube_01 to left" --backend oracle --seed 0 --trace-out artifacts/traces/seed0_nominal_transfer.jsonl
+
+# 4. CLI: отказ первого захвата (injected_adapter_fault) и ограниченное восстановление
+.\.venv\Scripts\python.exe -m orchestrator.cli --instruction "Move red_cube_01 to left" --backend oracle-fault --seed 0 --trace-out artifacts/traces/seed0_injected_fault_recovery.jsonl
 ```

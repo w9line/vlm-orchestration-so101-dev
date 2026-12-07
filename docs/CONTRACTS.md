@@ -40,7 +40,7 @@
 1. Внешний вызов `verify` завершился успешно (`ToolResult.success == True`).
 2. Внутренний предикат истинен (`ToolResult.output["success"] is True`).
 3. Статус предиката равен `"satisfied"` (статус `"unknown"` сохраняется в журнале и **никогда** не засчитывается).
-4. По свежему `observe` захват освобождён (`held_object_id is None` и `gripper not in {"holding", "unknown"}`).
+4. По свежему `observe` захват освобождён (`held_object_id is None` и `gripper != "holding"`). *(Примечание по `so101-oracle-backend@234b140`: при `10 < open_pct < 60` без удерживаемого объекта симулятор возвращает `gripper="unknown"`, что является стартовым полуоткрытым состоянием губок, а не ошибкой сенсора; фактическое удержание всегда определяется через `held_object_id` и `gripper == "holding"`.)*
 
 Пример составного предиката переноса:
 ```json
