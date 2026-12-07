@@ -11,6 +11,7 @@ from typing import Sequence
 from .contracts import Goal, PINNED_ORACLE_BACKEND_SHA, RunLimits
 from .loop import run
 from .planners.deterministic import DeterministicPlanner
+from .planners.vlm import VLMConfig, VLMPlanner
 
 _OBJECT_ALIASES: dict[str, str] = {
     "red_cube_01": "red_cube_01",
@@ -104,6 +105,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="mock",
         help="Execution backend plugin.",
     )
+    parser.add_argument(
+        "--planner",
+        choices=("deterministic", "vlm"),
+        default="deterministic",
+        help="Planner implementation (deterministic baseline or OpenAI-compatible VLM).",
+    )
+    parser.add_argument(
+        "--vlm-profile",
+        choices=("mtr", "local_qwen"),
+        default="mtr",
+        help="VLM endpoint profile (mtr=DeepSeek-V4.1-Flash via MTR_BASE_URL/MTR_API_KEY, local_qwen=127.0.0.1:8080).",
+    )
+    parser.add_argument("--vlm-base-url", default=None, help="Override VLM Chat Completions base URL.")
+    parser.add_argument("--vlm-model", default=None, help="Override VLM model ID.")
+    parser.add_argument(
+        "--vlm-frame-mode",
+        choices=("none", "front", "wrist"),
+        default="none",
+        help="Optional camera frame attached to VLM requests (none=compact oracle state only).",
+    )
+    parser.add_argument("--vlm-timeout-s", type=float, default=60.0, help="Per-request VLM HTTP timeout.")
     parser.add_argument("--max-actions", type=int, default=6, help="Max motion actions per run.")
     parser.add_argument("--max-pick-attempts", type=int, default=2, help="Max pick attempts per run.")
     parser.add_argument("--timeout-s", type=float, default=120.0, help="Overall run timeout in seconds.")
@@ -131,7 +153,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_pick_attempts=args.max_pick_attempts,
         timeout_s=args.timeout_s,
     )
-    planner = DeterministicPlanner()
 
     if args.backend == "mock":
         from plugins.mock import MockOraclePlugin
@@ -152,6 +173,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         backend_sha = PINNED_ORACLE_BACKEND_SHA
     else:  # pragma: no cover
         return 2
+
+    if args.planner == "vlm":
+        vlm_cfg = VLMConfig.from_env(
+            profile=args.vlm_profile,
+            base_url=args.vlm_base_url,
+            model=args.vlm_model,
+            frame_mode=args.vlm_frame_mode,
+            timeout_s=args.vlm_timeout_s,
+        )
+
+        def _fetch_frame(camera: str) -> dict | None:
+            res = plugin.invoke_tool("get_frame", {"camera": camera})
+            return res.output if res.success else None
+
+        planner = VLMPlanner(
+            vlm_cfg,
+            frame_provider=_fetch_frame if args.vlm_frame_mode != "none" else None,
+        )
+    else:
+        planner = DeterministicPlanner()
 
     try:
         result = run(

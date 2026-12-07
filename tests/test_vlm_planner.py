@@ -1,0 +1,150 @@
+"""Offline unit tests for VLMPlanner, PNG frame encoding, format repair, and trace redaction."""
+from __future__ import annotations
+
+import base64
+import json
+from pathlib import Path
+from typing import Any
+
+from orchestrator.cli import build_transfer_goal
+from orchestrator.contracts import RunLimits
+from orchestrator.loop import run
+from orchestrator.planners.vlm import (
+    DEFAULT_LOCAL_QWEN_MODEL,
+    DEFAULT_MTR_MODEL,
+    VLMConfig,
+    VLMPlanner,
+    encode_rgb8_base64_to_png_data_url,
+)
+from plugins.mock import MockOraclePlugin
+from plugins.oracle import SyntheticFirstGraspFaultPlugin
+
+
+def _fake_rgb_frame(width: int = 4, height: int = 3) -> dict[str, Any]:
+    raw = bytes([255, 0, 0] * (width * height))
+    return {
+        "encoding": "rgb8/base64",
+        "width": width,
+        "height": height,
+        "data_base64": base64.b64encode(raw).decode("ascii"),
+    }
+
+
+def test_encode_rgb8_base64_produces_valid_png_data_url() -> None:
+    frame = _fake_rgb_frame(4, 3)
+    data_url = encode_rgb8_base64_to_png_data_url(frame["data_base64"], frame["width"], frame["height"])
+
+    assert data_url.startswith("data:image/png;base64,")
+    png_bytes = base64.b64decode(data_url.split(",", 1)[1])
+    assert png_bytes[:8] == b"\x89PNG\r\n\x1a\n"
+    assert b"IHDR" in png_bytes
+    assert b"IDAT" in png_bytes
+    assert b"IEND" in png_bytes
+
+
+def test_vlm_config_from_env_profiles(monkeypatch) -> None:
+    monkeypatch.setenv("MTR_BASE_URL", "https://mtr.example/v1/")
+    monkeypatch.setenv("MTR_API_KEY", "test-placeholder-token")
+    cfg = VLMConfig.from_env(profile="mtr")
+    assert cfg.base_url == "https://mtr.example/v1"
+    assert cfg.model == DEFAULT_MTR_MODEL
+    assert cfg.api_key == "test-placeholder-token"
+
+    qwen_cfg = VLMConfig.from_env(profile="local_qwen")
+    assert qwen_cfg.base_url == "http://127.0.0.1:8080/v1"
+    assert qwen_cfg.model == DEFAULT_LOCAL_QWEN_MODEL
+
+
+def test_vlm_planner_format_repair_and_frame_not_leaked_to_trace(tmp_path: Path) -> None:
+    recorded_payloads: list[dict[str, Any]] = []
+    recorded_headers: list[dict[str, str]] = []
+    responses = iter(
+        [
+            # First attempt: invalid extra field -> triggers single format repair
+            '{"type":"tool_call","tool":"pick","arguments":{"target":"red_cube_01","extra":true}}',
+            # Repair attempt: valid fenced JSON pick
+            '```json\n{"type":"tool_call","tool":"pick","arguments":{"target":"red_cube_01"}}\n```',
+            # Next step: valid place
+            '{"type":"tool_call","tool":"place","arguments":{"destination":{"kind":"region","region":"left"}}}',
+        ]
+    )
+
+    def _fake_transport(url: str, payload: dict[str, Any], headers: dict[str, str], timeout_s: float) -> dict[str, Any]:
+        assert url == "https://mtr.example/v1/chat/completions"
+        recorded_payloads.append(payload)
+        recorded_headers.append(headers)
+        return {"choices": [{"message": {"content": next(responses)}}]}
+
+    secret_marker = "DO_NOT_LEAK_TO_JSONL_TRACE"
+    cfg = VLMConfig(
+        base_url="https://mtr.example/v1",
+        model="deepseek-v4.1-flash",
+        api_key=secret_marker,
+        frame_mode="front",
+    )
+    planner = VLMPlanner(cfg, transport=_fake_transport, frame_provider=lambda cam: _fake_rgb_frame(4, 3))
+    plugin = MockOraclePlugin(seed=0)
+    goal = build_transfer_goal("Move red_cube_01 to left", "red_cube_01", "left")
+    trace_file = tmp_path / "vlm_trace.jsonl"
+
+    result = run(
+        goal,
+        planner,
+        plugin,
+        limits=RunLimits(max_actions=6, max_pick_attempts=2, max_format_repairs=1),
+        trace_path=trace_file,
+    )
+
+    assert result.success is True
+    assert result.reason == "goal_satisfied"
+    assert result.steps_executed == 2
+    assert len(recorded_payloads) == 3
+
+    # Verify separate goal and scene fields + attached PNG image_url
+    first_user_content = recorded_payloads[0]["messages"][1]["content"]
+    assert isinstance(first_user_content, list)
+    text_json = json.loads(first_user_content[0]["text"])
+    assert "goal_instruction" in text_json
+    assert "goal_predicate" in text_json
+    assert "scene_state" in text_json
+    assert first_user_content[1]["type"] == "image_url"
+    assert first_user_content[1]["image_url"]["url"].startswith("data:image/png;base64,")
+
+    # Second call must contain format_repair_error
+    repair_json = json.loads(recorded_payloads[1]["messages"][1]["content"][0]["text"])
+    assert "format_repair_error" in repair_json
+
+    # Trace JSONL must NEVER contain secrets or base64 PNG frames
+    trace_text = trace_file.read_text(encoding="utf-8")
+    assert secret_marker not in trace_text
+    assert "data:image/png;base64," not in trace_text
+
+
+def test_vlm_planner_recovery_after_injected_grasp_failure() -> None:
+    responses = iter(
+        [
+            '{"type":"tool_call","tool":"pick","arguments":{"target":"red_cube_01"}}',
+            '{"type":"tool_call","tool":"pick","arguments":{"target":"red_cube_01"}}',
+            '{"type":"tool_call","tool":"place","arguments":{"destination":{"kind":"region","region":"left"}}}',
+        ]
+    )
+
+    def _fake_transport(url: str, payload: dict[str, Any], headers: dict[str, str], timeout_s: float) -> dict[str, Any]:
+        return {"choices": [{"message": {"content": next(responses)}}]}
+
+    cfg = VLMConfig(base_url="https://mtr.example/v1", model="deepseek-v4.1-flash", frame_mode="none")
+    planner = VLMPlanner(cfg, transport=_fake_transport)
+    plugin = SyntheticFirstGraspFaultPlugin(MockOraclePlugin(seed=0), fail_pick_call_number=1)
+    goal = build_transfer_goal("Move red_cube_01 to left", "red_cube_01", "left")
+
+    result = run(
+        goal,
+        planner,
+        plugin,
+        limits=RunLimits(max_actions=6, max_pick_attempts=2),
+        fault_source="injected_adapter_fault",
+    )
+
+    assert result.success is True
+    assert result.steps_executed == 3
+    assert result.pick_attempts == 2

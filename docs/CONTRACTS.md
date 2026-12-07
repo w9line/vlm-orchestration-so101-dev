@@ -60,3 +60,10 @@
 - Запланированная остановка планировщика (`ambiguous_goal`, `target_not_found`, `gripper_occupied_other_object`) и исчерпание бюджета (`action_budget_exhausted`, `pick_budget_exhausted`) фиксируются разными причинами.
 - Источник сбоя явно маркируется в поле `fault_source` (например, `"injected_adapter_fault"` для синтетического отказа интерфейса).
 - **Безопасность журнала:** в JSONL пишутся только структурированные метаданные, команды, статусы, коды ошибок, тайминги и компактное наблюдение (без base64-кадров и секретов).
+
+## 6. VLM-планировщик (`orchestrator/planners/vlm.py`)
+- OpenAI-совместимый последовательный клиент Chat Completions без внешних HTTP/imaging зависимостей (встроенный stdlib-кодер `rgb8/base64` → PNG `data:image/png;base64,...`).
+- **Основной профиль MVP (`mtr`):** модель `deepseek-v4.1-flash`, адрес и ключ задаются локально через `MTR_BASE_URL` и `MTR_API_KEY` (см. `.env.example`, лимит MTR — 100 запросов/сутки, без параллельного спама).
+- **Резервный профиль (`local_qwen`):** модель `qwen4-35b-a3b-uncensored` на `http://127.0.0.1:8080/v1` (через SSH-туннель).
+- Режимы наблюдений: `frame_mode="none"` (компактный oracle state) и `frame_mode="front" | "wrist"` (state + свежий PNG-кадр).
+- Цель (`goal_instruction`, `goal_predicate`) и состояние сцены (`scene_state`, `last_step`, `budgets`) передаются отдельными полями; при ошибке формата/аргументов цикл даёт ровно 1 попытку `format_repair` без вызова плагина.

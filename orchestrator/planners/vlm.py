@@ -1,0 +1,264 @@
+"""OpenAI-compatible Chat Completions VLM planner (MTR DeepSeek-V4.1-Flash / local Qwen fallback)."""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import struct
+import urllib.error
+import urllib.request
+import zlib
+from dataclasses import dataclass
+from typing import Any, Callable, Literal
+
+from ..contracts import Decision, StepContext
+
+DEFAULT_MTR_MODEL = "deepseek-v4.1-flash"
+DEFAULT_LOCAL_QWEN_URL = "http://127.0.0.1:8080/v1"
+DEFAULT_LOCAL_QWEN_MODEL = "qwen4-35b-a3b-uncensored"
+
+FrameMode = Literal["none", "front", "wrist"]
+TransportFn = Callable[[str, dict[str, Any], dict[str, str], float], dict[str, Any]]
+FrameProviderFn = Callable[[str], dict[str, Any] | None]
+
+
+def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+    return struct.pack("!I", len(data)) + chunk_type + data + struct.pack("!I", crc)
+
+
+def encode_rgb8_base64_to_png_data_url(rgb_b64: str, width: int, height: int) -> str:
+    """Convert uncompressed rgb8/base64 frame from OracleBackend into a PNG data URL (stdlib only)."""
+    raw_rgb = base64.b64decode(rgb_b64)
+    expected = width * height * 3
+    if len(raw_rgb) != expected:
+        raise ValueError(f"rgb8 buffer length {len(raw_rgb)} does not match {width}x{height}x3={expected}")
+
+    stride = width * 3
+    scanlines = bytearray()
+    for y in range(height):
+        scanlines.append(0)  # PNG filter type 0 (None)
+        start = y * stride
+        scanlines.extend(raw_rgb[start : start + stride])
+
+    ihdr = struct.pack("!IIBBBBB", width, height, 8, 2, 0, 0, 0)  # 8-bit RGB
+    idat = zlib.compress(bytes(scanlines), level=6)
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", idat)
+        + _png_chunk(b"IEND", b"")
+    )
+    return "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
+
+
+def _default_http_post(url: str, payload: dict[str, Any], headers: dict[str, str], timeout_s: float) -> dict[str, Any]:
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _default_http_get(url: str, headers: dict[str, str], timeout_s: float) -> dict[str, Any]:
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _compact_state_for_prompt(observation: dict[str, Any]) -> dict[str, Any]:
+    objects = []
+    for obj in observation.get("objects", ()):
+        if isinstance(obj, dict):
+            objects.append(
+                {
+                    "id": obj.get("id"),
+                    "color": obj.get("color"),
+                    "kind": obj.get("kind"),
+                    "region": obj.get("region"),
+                    "held": obj.get("held"),
+                    "stable": obj.get("stable"),
+                }
+            )
+    return {
+        "sim_time_s": observation.get("sim_time_s"),
+        "gripper": observation.get("gripper"),
+        "held_object_id": observation.get("held_object_id"),
+        "objects": objects,
+    }
+
+
+def _extract_json_object(text: str) -> dict[str, Any]:
+    cleaned = text.strip()
+    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, flags=re.DOTALL)
+    if fence:
+        cleaned = fence.group(1).strip()
+    elif not cleaned.startswith("{"):
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start != -1 and end > start:
+            cleaned = cleaned[start : end + 1]
+    parsed = json.loads(cleaned)
+    if not isinstance(parsed, dict):
+        raise ValueError("VLM response must be a JSON object")
+    return parsed
+
+
+@dataclass(frozen=True)
+class VLMConfig:
+    """Configuration for OpenAI-compatible VLM Chat Completions client."""
+
+    base_url: str
+    model: str = DEFAULT_MTR_MODEL
+    api_key: str | None = None
+    frame_mode: FrameMode = "none"
+    timeout_s: float = 60.0
+    temperature: float = 0.0
+    max_tokens: int = 256
+
+    def __post_init__(self) -> None:
+        if not self.base_url or not self.base_url.strip():
+            raise ValueError("VLM base_url must be nonempty")
+        if not self.model or not self.model.strip():
+            raise ValueError("VLM model must be nonempty")
+        if self.frame_mode not in {"none", "front", "wrist"}:
+            raise ValueError(f"unsupported frame_mode: {self.frame_mode!r}")
+        if self.timeout_s <= 0:
+            raise ValueError("timeout_s must be > 0")
+
+    @classmethod
+    def from_env(
+        cls,
+        *,
+        profile: Literal["mtr", "local_qwen"] = "mtr",
+        base_url: str | None = None,
+        model: str | None = None,
+        api_key: str | None = None,
+        frame_mode: FrameMode = "none",
+        timeout_s: float = 60.0,
+    ) -> "VLMConfig":
+        if profile == "local_qwen":
+            resolved_url = base_url or os.getenv("LOCAL_VLM_BASE_URL") or DEFAULT_LOCAL_QWEN_URL
+            resolved_model = model or os.getenv("LOCAL_VLM_MODEL") or DEFAULT_LOCAL_QWEN_MODEL
+            resolved_key = api_key if api_key is not None else os.getenv("LOCAL_VLM_API_KEY")
+        else:
+            resolved_url = base_url or os.getenv("MTR_BASE_URL", "")
+            resolved_model = model or os.getenv("MTR_MODEL") or DEFAULT_MTR_MODEL
+            resolved_key = api_key if api_key is not None else os.getenv("MTR_API_KEY")
+            if not resolved_url:
+                raise ValueError("MTR_BASE_URL environment variable (or --vlm-base-url) is required for profile='mtr'")
+        return cls(
+            base_url=resolved_url.rstrip("/"),
+            model=resolved_model,
+            api_key=resolved_key,
+            frame_mode=frame_mode,
+            timeout_s=timeout_s,
+        )
+
+
+SYSTEM_PROMPT = (
+    "You are the manipulation planner for a robotic arm (SO-101). "
+    "Return EXACTLY ONE JSON object with no extra text. "
+    "Allowed formats:\n"
+    '1) {"type":"tool_call","tool":"<tool_name>","arguments":{...}}\n'
+    '2) {"type":"stop","reason":"<short_snake_case_reason>"}\n'
+    "Rules:\n"
+    "- Choose ONLY one tool from allowed_tools and match its JSON Schema strictly (no extra keys).\n"
+    "- Use ONLY object IDs present in scene_state.objects.\n"
+    "- Never call pick when held_object_id is already set; if holding the target object, call place.\n"
+    "- If the goal is ambiguous, target is missing, or state is incompatible, return type='stop'.\n"
+    "- Goal verification is performed externally by the orchestrator; do not invent verify/observe calls."
+)
+
+
+class VLMPlanner:
+    """Sequential OpenAI-compatible Chat Completions planner implementing Planner protocol."""
+
+    mode: str = "vlm"
+
+    def __init__(
+        self,
+        config: VLMConfig,
+        *,
+        transport: TransportFn | None = None,
+        frame_provider: FrameProviderFn | None = None,
+    ) -> None:
+        self.config = config
+        self._transport = transport or _default_http_post
+        self._frame_provider = frame_provider
+
+    def _headers(self) -> dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        if self.config.api_key:
+            headers["Authorization"] = f"Bearer {self.config.api_key}"
+        return headers
+
+    def check_models(self) -> dict[str, Any]:
+        """Query GET {base_url}/models sequentially to check endpoint reachability."""
+        url = f"{self.config.base_url.rstrip('/')}/models"
+        return _default_http_get(url, self._headers(), self.config.timeout_s)
+
+    def build_messages(self, context: StepContext) -> list[dict[str, Any]]:
+        """Build Chat Completions messages with goal text and scene state in separate fields."""
+        user_payload: dict[str, Any] = {
+            "goal_instruction": context.instruction,
+            "goal_predicate": context.goal.predicate,
+            "scene_state": _compact_state_for_prompt(context.observation),
+            "last_step": context.last_step,
+            "budgets": {
+                "step_index": context.step_index,
+                "remaining_actions": context.remaining_actions,
+                "remaining_pick_attempts": context.remaining_pick_attempts,
+            },
+            "allowed_tools": [spec.to_dict() for spec in context.allowed_tools],
+        }
+        if context.format_repair_error:
+            user_payload["format_repair_error"] = context.format_repair_error
+
+        text_block = json.dumps(user_payload, ensure_ascii=False)
+
+        if self.config.frame_mode != "none" and self._frame_provider is not None:
+            frame = self._frame_provider(self.config.frame_mode)
+            if isinstance(frame, dict) and frame.get("encoding") == "rgb8/base64":
+                data_url = encode_rgb8_base64_to_png_data_url(
+                    rgb_b64=frame["data_base64"],
+                    width=int(frame["width"]),
+                    height=int(frame["height"]),
+                )
+                return [
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": text_block},
+                            {"type": "image_url", "image_url": {"url": data_url}},
+                        ],
+                    },
+                ]
+
+        return [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": text_block},
+        ]
+
+    def choose(self, context: StepContext) -> Decision:
+        url = f"{self.config.base_url.rstrip('/')}/chat/completions"
+        payload: dict[str, Any] = {
+            "model": self.config.model,
+            "messages": self.build_messages(context),
+            "temperature": self.config.temperature,
+            "max_tokens": self.config.max_tokens,
+        }
+        response = self._transport(url, payload, self._headers(), self.config.timeout_s)
+        choices = response.get("choices")
+        if not isinstance(choices, list) or not choices:
+            raise ValueError("VLM response missing choices")
+        content = choices[0].get("message", {}).get("content", "")
+        if isinstance(content, list):
+            content = "".join(
+                part.get("text", "") for part in content if isinstance(part, dict) and part.get("type") == "text"
+            )
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("VLM response content is empty")
+        raw_decision = _extract_json_object(content)
+        return Decision.from_dict(raw_decision)
