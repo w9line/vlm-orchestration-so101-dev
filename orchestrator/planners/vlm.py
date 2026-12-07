@@ -1,4 +1,4 @@
-"""OpenAI-compatible Chat Completions VLM planner (MTR DeepSeek-V4.1-Flash / local Qwen fallback)."""
+"""OpenAI-compatible Chat Completions VLM planner (RouterAI Gemini 3.1 Flash-Lite / local Qwen fallback)."""
 from __future__ import annotations
 
 import base64
@@ -14,7 +14,9 @@ from typing import Any, Callable, Literal
 
 from ..contracts import Decision, FrameUnavailableError, PlannerTransportError, StepContext
 
-DEFAULT_MTR_MODEL = "deepseek-v4.1-flash"
+DEFAULT_ROUTERAI_URL = "https://routerai.ru/api/v1"
+DEFAULT_ROUTERAI_MODEL = "google/gemini-3.1-flash-lite"
+DEFAULT_MTR_MODEL = DEFAULT_ROUTERAI_MODEL
 DEFAULT_LOCAL_QWEN_URL = "http://127.0.0.1:8080/v1"
 DEFAULT_LOCAL_QWEN_MODEL = "qwen4-35b-a3b-uncensored"
 
@@ -130,7 +132,7 @@ class VLMConfig:
     def from_env(
         cls,
         *,
-        profile: Literal["mtr", "local_qwen"] = "mtr",
+        profile: Literal["routerai", "mtr", "local_qwen"] = "routerai",
         base_url: str | None = None,
         model: str | None = None,
         api_key: str | None = None,
@@ -142,11 +144,24 @@ class VLMConfig:
             resolved_model = model or os.getenv("LOCAL_VLM_MODEL") or DEFAULT_LOCAL_QWEN_MODEL
             resolved_key = api_key if api_key is not None else os.getenv("LOCAL_VLM_API_KEY")
         else:
-            resolved_url = base_url or os.getenv("MTR_BASE_URL", "")
-            resolved_model = model or os.getenv("MTR_MODEL") or DEFAULT_MTR_MODEL
-            resolved_key = api_key if api_key is not None else os.getenv("MTR_API_KEY")
-            if not resolved_url:
-                raise ValueError("MTR_BASE_URL environment variable (or --vlm-base-url) is required for profile='mtr'")
+            # Both "routerai" and legacy "mtr" profiles use MTR_* with ROUTERAI_* fallback and RouterAI defaults.
+            resolved_url = (
+                base_url
+                or os.getenv("MTR_BASE_URL")
+                or os.getenv("ROUTERAI_BASE_URL")
+                or DEFAULT_ROUTERAI_URL
+            )
+            resolved_model = (
+                model
+                or os.getenv("MTR_MODEL")
+                or os.getenv("ROUTERAI_MODEL")
+                or DEFAULT_ROUTERAI_MODEL
+            )
+            resolved_key = (
+                api_key
+                if api_key is not None
+                else (os.getenv("MTR_API_KEY") or os.getenv("ROUTERAI_API_KEY"))
+            )
         return cls(
             base_url=resolved_url.rstrip("/"),
             model=resolved_model,
@@ -186,6 +201,7 @@ class VLMPlanner:
         self.config = config
         self._transport = transport or _default_http_post
         self._frame_provider = frame_provider
+        self.usage_history: list[dict[str, Any]] = []
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -264,6 +280,8 @@ class VLMPlanner:
             raise PlannerTransportError("vlm_transport_error", f"{type(exc).__name__}") from exc
         if not isinstance(response, dict):
             raise PlannerTransportError("vlm_transport_error", "non-object transport response")
+        if isinstance(response.get("usage"), dict):
+            self.usage_history.append(dict(response["usage"]))
         choices = response.get("choices")
         if not isinstance(choices, list) or not choices:
             raise ValueError("VLM response missing choices")

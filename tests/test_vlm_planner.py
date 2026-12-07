@@ -11,7 +11,8 @@ from orchestrator.contracts import RunLimits
 from orchestrator.loop import run
 from orchestrator.planners.vlm import (
     DEFAULT_LOCAL_QWEN_MODEL,
-    DEFAULT_MTR_MODEL,
+    DEFAULT_ROUTERAI_MODEL,
+    DEFAULT_ROUTERAI_URL,
     VLMConfig,
     VLMPlanner,
     encode_rgb8_base64_to_png_data_url,
@@ -43,12 +44,18 @@ def test_encode_rgb8_base64_produces_valid_png_data_url() -> None:
 
 
 def test_vlm_config_from_env_profiles(monkeypatch) -> None:
-    monkeypatch.setenv("MTR_BASE_URL", "https://mtr.example/v1/")
+    monkeypatch.delenv("MTR_BASE_URL", raising=False)
+    monkeypatch.delenv("MTR_MODEL", raising=False)
     monkeypatch.setenv("MTR_API_KEY", "test-placeholder-token")
+
     cfg = VLMConfig.from_env(profile="mtr")
-    assert cfg.base_url == "https://mtr.example/v1"
-    assert cfg.model == DEFAULT_MTR_MODEL
+    assert cfg.base_url == DEFAULT_ROUTERAI_URL
+    assert cfg.model == DEFAULT_ROUTERAI_MODEL
     assert cfg.api_key == "test-placeholder-token"
+
+    router_cfg = VLMConfig.from_env(profile="routerai")
+    assert router_cfg.base_url == "https://routerai.ru/api/v1"
+    assert router_cfg.model == "google/gemini-3.1-flash-lite"
 
     qwen_cfg = VLMConfig.from_env(profile="local_qwen")
     assert qwen_cfg.base_url == "http://127.0.0.1:8080/v1"

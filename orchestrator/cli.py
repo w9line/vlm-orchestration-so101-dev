@@ -113,9 +113,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--vlm-profile",
-        choices=("mtr", "local_qwen"),
-        default="mtr",
-        help="VLM endpoint profile (mtr=DeepSeek-V4.1-Flash via MTR_BASE_URL/MTR_API_KEY, local_qwen=127.0.0.1:8080).",
+        choices=("routerai", "mtr", "local_qwen"),
+        default="routerai",
+        help="VLM endpoint profile (routerai/mtr=Gemini 3.1 Flash-Lite via RouterAI, local_qwen=127.0.0.1:8080).",
     )
     parser.add_argument("--vlm-base-url", default=None, help="Override VLM Chat Completions base URL.")
     parser.add_argument("--vlm-model", default=None, help="Override VLM model ID.")

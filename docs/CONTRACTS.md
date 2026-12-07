@@ -67,7 +67,7 @@
 
 ## 6. VLM-планировщик (`orchestrator/planners/vlm.py`)
 - OpenAI-совместимый последовательный клиент Chat Completions без внешних HTTP/imaging зависимостей (встроенный stdlib-кодер `rgb8/base64` → PNG `data:image/png;base64,...`).
-- **Основной профиль MVP (`mtr`):** модель `deepseek-v4.1-flash`, адрес и ключ задаются локально через `MTR_BASE_URL` и `MTR_API_KEY` (см. `.env.example`, лимит MTR — 100 запросов/сутки, без параллельного спама).
+- **Основной профиль VLM (`routerai` / `mtr`):** модель `google/gemini-3.1-flash-lite` через RouterAI (`https://routerai.ru/api/v1`), ключ задаётся локально через `MTR_API_KEY` (или `ROUTERAI_API_KEY`, см. `.env.example`).
 - **Резервный профиль (`local_qwen`):** модель `qwen4-35b-a3b-uncensored` на `http://127.0.0.1:8080/v1` (через SSH-туннель).
 - Режимы наблюдений: `frame_mode="none"` (компактный oracle state) и `frame_mode="front" | "wrist"` (state + свежий PNG-кадр).
 - Цель (`goal_instruction`, `goal_predicate`) и состояние сцены (`scene_state`, `last_step`, `budgets`) передаются отдельными полями; при ошибке формата/аргументов цикл даёт ровно 1 попытку `format_repair` без вызова плагина.

@@ -124,9 +124,23 @@ def run_visual_two_frame_probe(
     }
 
 
+def _summarize_usage(records: list[dict[str, Any]]) -> dict[str, Any]:
+    prompt_tokens = sum(int(r.get("prompt_tokens", 0) or 0) for r in records)
+    completion_tokens = sum(int(r.get("completion_tokens", 0) or 0) for r in records)
+    total_tokens = sum(int(r.get("total_tokens", 0) or 0) for r in records)
+    costs = [float(r["cost"]) for r in records if isinstance(r.get("cost"), (int, float))]
+    return {
+        "requests": len(records),
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": total_tokens,
+        "reported_cost": round(sum(costs), 6) if costs else None,
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Sequential live VLM smoke against MuJoCo seed=0.")
-    parser.add_argument("--profile", choices=("mtr", "local_qwen"), default="mtr")
+    parser.add_argument("--profile", choices=("routerai", "mtr", "local_qwen"), default="routerai")
     parser.add_argument("--base-url", default=None)
     parser.add_argument("--model", default=None)
     parser.add_argument("--frame-mode", choices=("none", "front", "wrist"), default="front")
@@ -135,6 +149,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--trace-dir", type=Path, default=Path("artifacts/local/vlm_smoke"))
     args = parser.parse_args(argv)
 
+    run_start = time.monotonic()
     cfg = VLMConfig.from_env(
         profile=args.profile,
         base_url=args.base_url,
@@ -173,6 +188,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     goal = build_transfer_goal("Move red_cube_01 to left", "red_cube_01", "left")
     trace_path = args.trace_dir / f"vlm_{args.profile}_{args.frame_mode}_seed{args.seed}_recovery.jsonl"
 
+    t_rec = time.monotonic()
     try:
         result = run(
             goal,
@@ -187,9 +203,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     finally:
         plugin.close()
+    recovery_elapsed_s = round(time.monotonic() - t_rec, 2)
+
+    step_sequence = [
+        {
+            "step": ev.get("step"),
+            "tool": ev.get("tool_call", {}).get("tool"),
+            "arguments": ev.get("tool_call", {}).get("arguments"),
+            "status": ev.get("status"),
+            "error_code": (ev.get("error") or {}).get("code"),
+            "planning_ms": ev.get("planning_ms"),
+            "execution_ms": ev.get("execution_ms"),
+        }
+        for ev in result.events
+        if ev.get("event_type") == "step"
+    ]
 
     report = {
         "profile": args.profile,
+        "base_url": cfg.base_url,
         "model": cfg.model,
         "frame_mode": cfg.frame_mode,
         "models_check_ms": models_ms,
@@ -198,8 +230,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         "visual_two_frame_probe": visual_probe,
         "recovery_success": result.success,
         "recovery_reason": result.reason,
+        "recovery_elapsed_s": recovery_elapsed_s,
+        "total_elapsed_s": round(time.monotonic() - run_start, 2),
         "steps_executed": result.steps_executed,
         "pick_attempts": result.pick_attempts,
+        "step_sequence": step_sequence,
+        "final_verify": result.final_verify,
+        "recovery_usage": _summarize_usage(planner.usage_history),
         "trace_path": result.trace_path,
     }
     print(json.dumps(report, ensure_ascii=False))

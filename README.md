@@ -9,8 +9,8 @@ VLM-ready bounded agent loop and swappable plugin adapters for the SO-101 manipu
   - `OraclePluginAdapter` (`plugins/oracle.py`) — real MuJoCo simulator adapter pinned to `so101-oracle-backend@234b1404f5febf08d888aa3992957b3b0c68f4e1`.
   - `SyntheticFirstGraspFaultPlugin` (`injected_adapter_fault`) — explicit synthetic first-`GRASP_FAILED` wrapper for recovery verification.
 - **Swappable planners (`orchestrator/planners/`):**
-  - `DeterministicPlanner` — rule-based baseline operating on the same `StepContext` as VLM.
-  - `VLMPlanner` — sequential OpenAI-compatible Chat Completions client supporting `deepseek-v4.1-flash` (MTR via `MTR_BASE_URL` / `MTR_API_KEY`) and local fallback `qwen4-35b-a3b-uncensored` (`http://127.0.0.1:8080/v1`), with stdlib `rgb8/base64 → PNG` frame encoding.
+  - `DeterministicPlanner` — rule-based baseline operating on the same `StepContext` as VLM (used for offline tests and benchmark comparison).
+  - `VLMPlanner` — sequential OpenAI-compatible Chat Completions client defaulting to **Gemini 3.1 Flash-Lite** (`google/gemini-3.1-flash-lite`) via **RouterAI** (`https://routerai.ru/api/v1`, key in local `MTR_API_KEY`), with local fallback `qwen4-35b-a3b-uncensored` (`http://127.0.0.1:8080/v1`) and stdlib `rgb8/base64 → PNG` frame encoding.
 - **Team-ready AI docs:** [AGENTS.md](AGENTS.md), [docs/CONTRACTS.md](docs/CONTRACTS.md), [docs/STATUS.md](docs/STATUS.md).
 
 ## Tech Stack
@@ -60,9 +60,10 @@ Run the full test suite and both seed-0 CLI scenarios:
 Copy `.env.example` to `.env` (never commit `.env` or API keys) or export environment variables locally:
 
 ```powershell
-# MTR (DeepSeek-V4.1-Flash, 100 req/day limit, sequential client)
-$env:MTR_BASE_URL = "<your-mtr-base-url>"
-$env:MTR_API_KEY  = "<your-mtr-api-key>"
+# RouterAI (Gemini 3.1 Flash-Lite — primary VLM planner)
+$env:MTR_BASE_URL = "https://routerai.ru/api/v1"
+$env:MTR_MODEL    = "google/gemini-3.1-flash-lite"
+$env:MTR_API_KEY  = "<your-local-routerai-api-key>"
 .\.venv\Scripts\python.exe -m orchestrator.vlm_smoke --profile mtr --frame-mode front --seed 0
 
 # Local fallback (Qwen4-35B-A3B via SSH tunnel on 127.0.0.1:8080)

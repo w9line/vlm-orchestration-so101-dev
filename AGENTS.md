@@ -39,7 +39,7 @@
 # 4. CLI: отказ первого захвата (injected_adapter_fault) и ограниченное восстановление
 .\.venv\Scripts\python.exe -m orchestrator.cli --instruction "Move red_cube_01 to left" --backend oracle-fault --seed 0 --trace-out artifacts/traces/seed0_injected_fault_recovery.jsonl
 
-# 5. Live VLM smoke (последовательный клиент, после задания MTR_BASE_URL/MTR_API_KEY или поднятия 127.0.0.1:8080)
+# 5. Live VLM smoke (RouterAI Gemini 3.1 Flash-Lite при локальном MTR_API_KEY или резервный Qwen на 127.0.0.1:8080)
 .\.venv\Scripts\python.exe -m orchestrator.vlm_smoke --profile mtr --frame-mode front --seed 0
 .\.venv\Scripts\python.exe -m orchestrator.vlm_smoke --profile local_qwen --frame-mode front --seed 0
 ```
