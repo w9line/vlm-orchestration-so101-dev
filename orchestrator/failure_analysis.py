@@ -238,12 +238,20 @@ def analyze_failure(
                     recommended_action="replan_pick_then_place",
                     explanation="OBJECT_LOST during transfer; re-observed dropped object, replanning pick -> place.",
                 )
+            if remaining_pick_attempts <= 0:
+                return FailureAnalysis(
+                    error_code=code,
+                    category="fatal",
+                    retryable=False,
+                    recommended_action="stop_pick_budget_exhausted",
+                    explanation="OBJECT_LOST occurred with no remaining pick attempts to re-grasp.",
+                )
             return FailureAnalysis(
                 error_code=code,
                 category="fatal",
                 retryable=False,
                 recommended_action="stop_budget_insufficient",
-                explanation="OBJECT_LOST occurred but remaining pick/action budget is insufficient to re-grasp.",
+                explanation="OBJECT_LOST occurred but remaining action budget (<2) cannot complete pick + place.",
             )
         return FailureAnalysis(
             error_code=code,

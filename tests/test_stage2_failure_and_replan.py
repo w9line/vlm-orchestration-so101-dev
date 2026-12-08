@@ -158,3 +158,91 @@ def test_cli_multi_goal_blue_cube_to_right_succeeds(capsys) -> None:
     assert payload["reason"] == "goal_satisfied"
     assert payload["final_report"]["status"] == "goal_satisfied"
     assert "blue_cube_01" in payload["final_report"]["headline"]
+
+
+def test_already_satisfied_goal_finishes_in_zero_steps() -> None:
+    plugin = MockOraclePlugin(seed=0, initial_region="left")
+    goal = build_transfer_goal("Move red_cube_01 to left", "red_cube_01", "left")
+
+    result = run(goal, DeterministicPlanner(), plugin)
+
+    assert result.success is True
+    assert result.reason == "goal_satisfied"
+    assert result.steps_executed == 0
+    assert plugin.motion_calls == []
+    assert [name for name, _ in plugin.calls] == ["observe", "verify"]
+
+
+def test_strict_call_order_observe_verify_around_every_motion() -> None:
+    plugin = MockOraclePlugin(seed=0, initial_region="center")
+    goal = build_transfer_goal("Move red_cube_01 to left", "red_cube_01", "left")
+
+    result = run(goal, DeterministicPlanner(), plugin)
+
+    assert result.success is True
+    assert [name for name, _ in plugin.calls] == [
+        "observe",
+        "verify",
+        "pick",
+        "observe",
+        "verify",
+        "place",
+        "observe",
+        "verify",
+    ]
+
+
+def test_release_precondition_blocks_release_on_empty_gripper() -> None:
+    from orchestrator.contracts import Decision
+
+    class _AlwaysReleasePlanner:
+        mode = "deterministic"
+
+        def choose(self, context: StepContext) -> Decision:
+            return Decision.tool_call("release", {})
+
+    plugin = MockOraclePlugin(seed=0, enable_release=True)
+    goal = build_transfer_goal("Move red_cube_01 to left", "red_cube_01", "left")
+
+    result = run(goal, _AlwaysReleasePlanner(), plugin)
+
+    assert result.success is False
+    assert result.reason == "invalid_state_precondition"
+    assert plugin.motion_calls == []
+
+
+def test_cli_duplicate_color_and_missing_target_refuse_without_motion(monkeypatch, capsys) -> None:
+    from plugins import mock as mock_mod
+
+    def _dup_plugin_factory(*, seed: int = 0, enable_release: bool = True):
+        return MockOraclePlugin(
+            seed=seed,
+            enable_release=enable_release,
+            extra_objects=[
+                {
+                    "id": "red_cube_02",
+                    "name": "red cube 2",
+                    "kind": "cube",
+                    "color": "red",
+                    "region": "center",
+                    "held": False,
+                    "stable": True,
+                    "position_m": [0.22, 0.04, 0.02],
+                }
+            ],
+        )
+
+    monkeypatch.setattr(mock_mod, "MockOraclePlugin", _dup_plugin_factory)
+
+    code_ambig = cli_main(["--instruction", "Move red cube to left", "--backend", "mock"])
+    payload_ambig = json.loads(capsys.readouterr().out)
+    assert code_ambig == 2
+    assert payload_ambig["reason"] == "ambiguous_goal"
+    assert set(payload_ambig["candidates"]) == {"red_cube_01", "red_cube_02"}
+    assert payload_ambig["steps_executed"] == 0
+
+    code_missing = cli_main(["--instruction", "Move purple cube to left", "--backend", "mock"])
+    payload_missing = json.loads(capsys.readouterr().out)
+    assert code_missing == 2
+    assert payload_missing["reason"] == "target_not_found"
+    assert payload_missing["steps_executed"] == 0

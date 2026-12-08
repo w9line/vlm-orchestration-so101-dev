@@ -686,8 +686,8 @@ def run(
 
         # Fatal failure diagnosed by FailureAnalyzer -> stop and explain cleanly.
         if failure_diag is not None and failure_diag.category == "fatal":
-            if failure_diag.error_code == "GRASP_FAILED" and pick_attempts >= limits.max_pick_attempts:
+            if failure_diag.recommended_action == "stop_pick_budget_exhausted" and pick_attempts >= limits.max_pick_attempts:
                 return _finish(False, "pick_budget_exhausted")
-            if failure_diag.recommended_action == "stop_budget_insufficient":
+            if failure_diag.recommended_action in {"stop_budget_insufficient", "stop_pick_budget_exhausted"}:
                 return _finish(False, "action_budget_exhausted")
             return _finish(False, "non_retryable_action_error")
