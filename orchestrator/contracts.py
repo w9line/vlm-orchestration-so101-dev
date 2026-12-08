@@ -1,4 +1,4 @@
-"""Core contracts, ports, and strict pre-dispatch schema validation for the agent loop."""
+"""Core contracts, ports, planning/failure models, and strict pre-dispatch schema validation."""
 from __future__ import annotations
 
 import math
@@ -6,9 +6,19 @@ import re
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal, Protocol, runtime_checkable
 
-CONTRACT_VERSION = "0.2"
+CONTRACT_VERSION = "0.3"
 PINNED_ORACLE_BACKEND_SHA = "234b1404f5febf08d888aa3992957b3b0c68f4e1"
-DEFAULT_ALLOWED_MOTION_TOOLS: tuple[str, ...] = ("pick", "place")
+DEFAULT_ALLOWED_MOTION_TOOLS: tuple[str, ...] = ("pick", "place", "release")
+RECOVERABLE_ERROR_CODES: frozenset[str] = frozenset(
+    {
+        "GRASP_FAILED",
+        "OBJECT_LOST",
+        "PLACEMENT_FAILED",
+        "UNSTABLE_PLACEMENT",
+        "RELEASE_FAILED",
+        "TARGET_UNREACHABLE",
+    }
+)
 _STOP_REASON_RE = re.compile(r"^[a-z][a-z0-9_]{1,63}$")
 
 
@@ -53,6 +63,69 @@ class Goal:
             raise ValueError("goal instruction must be nonempty")
         if not isinstance(self.predicate, dict) or not self.predicate:
             raise ValueError("goal predicate must be a nonempty dict")
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class PlanStep:
+    """Single planned high-level manipulation step in ExecutionPlan."""
+
+    step_id: str
+    action: Literal["pick", "place", "release"]
+    target_object: str | None = None
+    destination: dict[str, Any] | None = None
+    rationale: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class ExecutionPlan:
+    """Explicit multi-step plan constructed from the task, live state, and tool catalog."""
+
+    version: int
+    goal_summary: str
+    steps: tuple[PlanStep, ...]
+    status: Literal["active", "replanned", "completed", "aborted"] = "active"
+    note: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "version": self.version,
+            "goal_summary": self.goal_summary,
+            "status": self.status,
+            "note": self.note,
+            "steps": [step.to_dict() for step in self.steps],
+        }
+
+
+@dataclass(frozen=True)
+class FailureAnalysis:
+    """Structured diagnosis produced after a motion failure or unexpected world state."""
+
+    error_code: str
+    category: Literal["recoverable", "needs_clear_gripper", "fatal"]
+    retryable: bool
+    recommended_action: str
+    explanation: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class FinalReport:
+    """Human-readable outcome report ('сообщить о результате' / 'объяснись')."""
+
+    status: Literal["goal_satisfied", "failed"]
+    headline: str
+    explanation: str
+    steps_taken: tuple[str, ...]
+    recovery_events: tuple[str, ...]
+    final_reason: str
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -245,8 +318,7 @@ class ToolResult:
         )
 
     def to_dict(self) -> dict[str, Any]:
-        data = asdict(self)
-        return data
+        return asdict(self)
 
 
 @dataclass(frozen=True)
@@ -262,6 +334,9 @@ class StepContext:
     remaining_actions: int
     remaining_pick_attempts: int
     format_repair_error: str | None = None
+    obs_seq: int = 0
+    plan: ExecutionPlan | None = None
+    failure_analysis: FailureAnalysis | None = None
 
 
 @dataclass(frozen=True)
@@ -303,6 +378,8 @@ class RunResult:
     trace_path: str | None = None
     fault_source: str | None = None
     events: tuple[dict[str, Any], ...] = ()
+    plan: ExecutionPlan | None = None
+    final_report: FinalReport | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
