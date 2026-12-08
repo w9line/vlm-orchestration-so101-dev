@@ -347,7 +347,8 @@ def test_demo_server_vlm_roles_hides_runtime_api_key_and_streams_role_events(
     form_secret = "sk-realtime-ui-secret-do-not-leak-9911"
 
     def _plugin_factory(backend: str, fault_mode: str, seed: int, scenario: str) -> tuple[Any, str, str | None]:
-        return _FrameMockPlugin(seed=seed, enable_release=True), "mock-live-roles", None
+        # Fail first 3 pick attempts to verify default max_pick_attempts=10 and scaled replan budget.
+        return _FrameMockPlugin(seed=seed, fail_pick_attempts={1, 2, 3}, enable_release=True), "mock-live-roles", None
 
     seen_auth_headers: list[str] = []
 
@@ -369,11 +370,12 @@ def test_demo_server_vlm_roles_hides_runtime_api_key_and_streams_role_events(
                 "reason": "single_transfer",
             }
         elif sys_prompt.startswith("Role 2:"):
+            u2 = json.loads(payload["messages"][1]["content"])
             out = {
                 "status": "ok",
                 "subtask_id": "s1",
-                "tool_plan_version": 1,
-                "base_obs_seq": 1,
+                "tool_plan_version": int(u2["tool_plan_version"]),
+                "base_obs_seq": int(u2["obs_seq"]),
                 "steps": [
                     {"tool": "pick", "arguments": {"target": "red_cube_01"}, "expected_postcondition": "holding_target"},
                     {"tool": "place", "arguments": {"destination": {"kind": "region", "region": "left"}}, "expected_postcondition": "object_in_region_released"},
@@ -384,12 +386,15 @@ def test_demo_server_vlm_roles_hides_runtime_api_key_and_streams_role_events(
             user_txt = payload["messages"][1]["content"][0]["text"]
             u = json.loads(user_txt)
             tool_name = u["executed_call"]["tool"]
+            ok_step = bool(u["plugin_result"]["success"])
             out = {
-                "status": "passed",
-                "reason_code": f"{tool_name}_ok",
-                "evidence": ["frame_and_state_ok"],
-                "state_matches_expected": True,
+                "status": "passed" if ok_step else "failed",
+                "reason_code": f"{tool_name}_{'ok' if ok_step else 'failed'}",
+                "evidence": ["frame_and_state_checked"],
+                "state_matches_expected": ok_step,
             }
+        elif sys_prompt.startswith("Role 4:"):
+            out = {"action": "retry_step", "reason_code": "grasp_failed", "suggested_tool_hint": "pick"}
         elif sys_prompt.startswith("Role 5:"):
             out = {"decision": "complete", "reason_code": "all_done", "summary": "red_cube_01 in left"}
         else:
@@ -420,6 +425,7 @@ def test_demo_server_vlm_roles_hides_runtime_api_key_and_streams_role_events(
             html = resp.read().decode("utf-8")
             assert 'value="vlm_roles"' in html
             assert 'id="apiKeyInput"' in html
+            assert 'id="maxPickInput"' in html
             assert "frameScrubber" not in html
             assert "playPauseBtn" not in html
             assert "Mock stub" not in html
@@ -438,6 +444,8 @@ def test_demo_server_vlm_roles_hides_runtime_api_key_and_streams_role_events(
             },
         )
         assert code == 202
+        assert started["params"]["max_pick_attempts"] == 10
+        assert started["params"]["max_actions"] == 14
         assert form_secret not in json.dumps(started)
 
         events = _read_sse_events(f"{base}/api/runs/{started['run_id']}/events")
@@ -447,6 +455,7 @@ def test_demo_server_vlm_roles_hides_runtime_api_key_and_streams_role_events(
         assert len(role_events) >= 5
         assert events[-1]["event_type"] == "final"
         assert events[-1]["success"] is True
+        assert events[-1]["pick_attempts"] == 4
         assert events[-1]["vlm_stats"]["http_requests"] == len(seen_auth_headers)
         assert events[-1]["vlm_stats"]["cost_known"] is True
     finally:

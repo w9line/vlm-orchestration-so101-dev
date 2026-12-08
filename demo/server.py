@@ -410,14 +410,14 @@ class DemoSessionManager:
             raise ValueError("playback_speed must be in [0.0, 10.0] (0=instant, 1.0=real-time)")
         playback_speed = float(playback_speed)
 
-        max_actions = payload.get("max_actions", 8)
-        max_pick_attempts = payload.get("max_pick_attempts", 2)
-        default_timeout = 240.0 if playback_speed > 0 else 120.0
-        timeout_s = payload.get("timeout_s", default_timeout)
-        if not isinstance(max_actions, int) or isinstance(max_actions, bool) or max_actions < 1 or max_actions > 20:
-            raise ValueError("max_actions must be an integer in [1, 20]")
+        max_pick_attempts = payload.get("max_pick_attempts", 10)
         if not isinstance(max_pick_attempts, int) or isinstance(max_pick_attempts, bool) or max_pick_attempts < 1 or max_pick_attempts > 10:
             raise ValueError("max_pick_attempts must be an integer in [1, 10]")
+        max_actions = payload.get("max_actions", max(14, max_pick_attempts + 4))
+        default_timeout = 240.0 if playback_speed > 0 else 120.0
+        timeout_s = payload.get("timeout_s", default_timeout)
+        if not isinstance(max_actions, int) or isinstance(max_actions, bool) or max_actions < 1 or max_actions > 40:
+            raise ValueError("max_actions must be an integer in [1, 40]")
         if not isinstance(timeout_s, (int, float)) or isinstance(timeout_s, bool) or timeout_s <= 0 or timeout_s > 600:
             raise ValueError("timeout_s must be in (0, 600]")
 
@@ -633,6 +633,8 @@ class DemoSessionManager:
                     wf_limits = WorkflowLimits(
                         max_actions=params["max_actions"],
                         max_pick_attempts_per_goal=params["max_pick_attempts"],
+                        max_role_calls=max(24, params["max_pick_attempts"] * 4 + 8),
+                        max_tool_replans_per_subtask=max(2, params["max_pick_attempts"]),
                         timeout_s=params["timeout_s"],
                     )
 

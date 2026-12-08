@@ -720,8 +720,8 @@
               </select>
             </div>
             <div>
-              <label class="field-label" for="backendDisplay">Симулятор</label>
-              <input id="backendDisplay" type="text" value="MuJoCo Oracle" readonly style="color:#8cb7ff;" />
+              <label class="field-label" for="maxPickInput">Попыток pick</label>
+              <input id="maxPickInput" type="number" min="1" max="10" value="10" />
             </div>
             <div>
               <label class="field-label" for="seedInput">Seed</label>
@@ -1347,6 +1347,7 @@
           playback_speed: Number($("speedSelect").value),
           frame_mode: $("frameModeSelect").value,
           backend: "oracle",
+          max_pick_attempts: Number($("maxPickInput").value || 10),
           seed: Number($("seedInput").value || 0),
           vlm_model: $("vlmModelInput").value.trim() || undefined,
           vlm_base_url: $("vlmBaseUrlInput").value.trim() || undefined,
