@@ -1,90 +1,40 @@
-"""Minimal CLI entrypoint for running deterministic or oracle transfer scenarios."""
+"""CLI entrypoint: observe -> GoalResolver -> plan -> bounded loop -> FinalReport + JSONL."""
 from __future__ import annotations
 
 import argparse
 import json
-import re
-import sys
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 from .contracts import Goal, PINNED_ORACLE_BACKEND_SHA, RunLimits
+from .goal_resolver import build_transfer_goal, resolve_goal_from_observation
 from .loop import run
 from .planners.deterministic import DeterministicPlanner
 from .planners.vlm import VLMConfig, VLMPlanner
 
-_OBJECT_ALIASES: dict[str, str] = {
-    "red_cube_01": "red_cube_01",
-    "red cube": "red_cube_01",
-    "красный кубик": "red_cube_01",
-    "красного кубика": "red_cube_01",
-    "green_cube_01": "green_cube_01",
-    "green cube": "green_cube_01",
-    "зелёный кубик": "green_cube_01",
-    "зеленый кубик": "green_cube_01",
-    "blue_cube_01": "blue_cube_01",
-    "blue cube": "blue_cube_01",
-    "синий кубик": "blue_cube_01",
-    "yellow_cube_01": "yellow_cube_01",
-    "yellow cube": "yellow_cube_01",
-    "жёлтый кубик": "yellow_cube_01",
-    "желтый кубик": "yellow_cube_01",
-}
-
-_REGION_ALIASES: dict[str, str] = {
-    "left": "left",
-    "левую зону": "left",
-    "влево": "left",
-    "слева": "left",
-    "right": "right",
-    "правую зону": "right",
-    "вправо": "right",
-    "справа": "right",
-    "center": "center",
-    "центр": "center",
+_DEFAULT_SMOKE_SCENE: dict[str, Any] = {
+    "objects": [
+        {"id": "red_cube_01", "color": "red", "kind": "cube"},
+        {"id": "green_cube_01", "color": "green", "kind": "cube"},
+        {"id": "blue_cube_01", "color": "blue", "kind": "cube"},
+        {"id": "yellow_cube_01", "color": "yellow", "kind": "cube"},
+        {"id": "green_container_01", "color": "green", "kind": "container"},
+    ]
 }
 
 
-def build_transfer_goal(instruction: str, object_id: str, region: str, scenario: str = "tabletop") -> Goal:
-    """Create a verified transfer Goal matching the OracleBackend composite predicate."""
-    predicate = {
-        "all": [
-            {"predicate": "in_region", "object": object_id, "region": region},
-            {"predicate": "gripper_empty"},
-            {"predicate": "stable", "object": object_id},
-        ]
-    }
-    return Goal(
-        instruction=instruction,
-        predicate=predicate,
-        target_object=object_id,
-        destination={"kind": "region", "region": region},
+def parse_instruction_to_goal(
+    instruction: str,
+    scenario: str = "tabletop",
+    observation: dict[str, Any] | None = None,
+) -> Goal | None:
+    """Resolve natural-language instruction against `observation` (or default tabletop scene if omitted)."""
+    res = resolve_goal_from_observation(
+        instruction,
+        observation if observation is not None else _DEFAULT_SMOKE_SCENE,
         scenario=scenario,
     )
-
-
-def parse_instruction_to_goal(instruction: str, scenario: str = "tabletop") -> Goal | None:
-    """Restricted deterministic parser for smoke runs; returns None on ambiguity or unknown targets."""
-    text = re.sub(r"\s+", " ", instruction.strip().lower())
-    if not text:
-        return None
-
-    matched_objects = {
-        obj_id for alias, obj_id in _OBJECT_ALIASES.items() if alias in text
-    }
-    matched_regions = {
-        region for alias, region in _REGION_ALIASES.items() if re.search(rf"(?<!\w){re.escape(alias)}(?!\w)", text)
-    }
-
-    if len(matched_objects) != 1 or len(matched_regions) != 1:
-        return None
-
-    return build_transfer_goal(
-        instruction=instruction.strip(),
-        object_id=next(iter(matched_objects)),
-        region=next(iter(matched_regions)),
-        scenario=scenario,
-    )
+    return res.goal
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -101,7 +51,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--scenario", default="tabletop", help="Scenario name (default: tabletop).")
     parser.add_argument(
         "--backend",
-        choices=("mock", "oracle", "oracle-fault"),
+        choices=("mock", "oracle", "oracle-fault", "oracle-object-lost"),
         default="mock",
         help="Execution backend plugin.",
     )
@@ -137,17 +87,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
-    goal = parse_instruction_to_goal(args.instruction, scenario=args.scenario)
-    if goal is None:
-        payload = {
-            "success": False,
-            "reason": "ambiguous_goal",
-            "instruction": args.instruction,
-            "steps_executed": 0,
-        }
-        print(json.dumps(payload, ensure_ascii=False))
-        return 2
-
     limits = RunLimits(
         max_actions=args.max_actions,
         max_pick_attempts=args.max_pick_attempts,
@@ -157,15 +96,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.backend == "mock":
         from plugins.mock import MockOraclePlugin
 
-        plugin = MockOraclePlugin(seed=args.seed)
+        plugin = MockOraclePlugin(seed=args.seed, enable_release=True)
         backend_sha = "mock"
         fault_source = None
-    elif args.backend in {"oracle", "oracle-fault"}:
-        from plugins.oracle import OraclePluginAdapter, SyntheticFirstGraspFaultPlugin
+    elif args.backend in {"oracle", "oracle-fault", "oracle-object-lost"}:
+        from plugins.oracle import (
+            OraclePluginAdapter,
+            SyntheticFirstGraspFaultPlugin,
+            SyntheticFirstPlaceObjectLostPlugin,
+        )
 
         base_plugin = OraclePluginAdapter(seed=args.seed, scenario=args.scenario)
         if args.backend == "oracle-fault":
             plugin = SyntheticFirstGraspFaultPlugin(base_plugin)
+            fault_source = "injected_adapter_fault"
+        elif args.backend == "oracle-object-lost":
+            plugin = SyntheticFirstPlaceObjectLostPlugin(base_plugin)
             fault_source = "injected_adapter_fault"
         else:
             plugin = base_plugin
@@ -174,29 +120,59 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:  # pragma: no cover
         return 2
 
-    if args.planner == "vlm":
-        vlm_cfg = VLMConfig.from_env(
-            profile=args.vlm_profile,
-            base_url=args.vlm_base_url,
-            model=args.vlm_model,
-            frame_mode=args.vlm_frame_mode,
-            timeout_s=args.vlm_timeout_s,
-        )
-
-        def _fetch_frame(camera: str) -> dict | None:
-            res = plugin.invoke_tool("get_frame", {"camera": camera})
-            return res.output if res.success else None
-
-        planner = VLMPlanner(
-            vlm_cfg,
-            frame_provider=_fetch_frame if args.vlm_frame_mode != "none" else None,
-        )
-    else:
-        planner = DeterministicPlanner()
-
     try:
+        # Ground instruction against live initial observation (no static blind guessing).
+        obs_res = plugin.invoke_tool("observe", {})
+        if not obs_res.success or not isinstance(obs_res.output, dict):
+            payload = {
+                "success": False,
+                "reason": "backend_unavailable",
+                "explanation": "Initial observe failed before goal grounding.",
+                "instruction": args.instruction,
+                "steps_executed": 0,
+            }
+            print(json.dumps(payload, ensure_ascii=False))
+            return 1
+
+        resolution = resolve_goal_from_observation(
+            args.instruction,
+            obs_res.output,
+            scenario=args.scenario,
+        )
+        if resolution.goal is None:
+            payload = {
+                "success": False,
+                "reason": resolution.reason or "ambiguous_goal",
+                "explanation": resolution.explanation,
+                "candidates": list(resolution.candidates),
+                "instruction": args.instruction,
+                "steps_executed": 0,
+            }
+            print(json.dumps(payload, ensure_ascii=False))
+            return 2
+
+        if args.planner == "vlm":
+            vlm_cfg = VLMConfig.from_env(
+                profile=args.vlm_profile,
+                base_url=args.vlm_base_url,
+                model=args.vlm_model,
+                frame_mode=args.vlm_frame_mode,
+                timeout_s=args.vlm_timeout_s,
+            )
+
+            def _fetch_frame(camera: str) -> dict | None:
+                res = plugin.invoke_tool("get_frame", {"camera": camera})
+                return res.output if res.success else None
+
+            planner = VLMPlanner(
+                vlm_cfg,
+                frame_provider=_fetch_frame if args.vlm_frame_mode != "none" else None,
+            )
+        else:
+            planner = DeterministicPlanner()
+
         result = run(
-            goal=goal,
+            goal=resolution.goal,
             planner=planner,
             plugin=plugin,
             limits=limits,
@@ -221,6 +197,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "steps_executed": result.steps_executed,
         "pick_attempts": result.pick_attempts,
         "final_verify": result.final_verify,
+        "final_report": result.final_report.to_dict() if result.final_report else None,
         "trace_path": result.trace_path,
     }
     print(json.dumps(summary, ensure_ascii=False))

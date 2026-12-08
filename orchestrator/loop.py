@@ -1,4 +1,6 @@
-"""Deterministic bounded agent loop: observe -> plan -> validate -> act -> observe -> verify."""
+"""Full bounded agent loop aligned with Miro flowchart:
+tools + observe -> resolve/verify -> plan -> (select -> validate -> act -> observe -> verify -> analyze/replan) -> report.
+"""
 from __future__ import annotations
 
 import json
@@ -11,6 +13,8 @@ from typing import Any
 from .contracts import (
     Decision,
     ErrorInfo,
+    ExecutionPlan,
+    FailureAnalysis,
     FrameUnavailableError,
     Goal,
     Planner,
@@ -21,10 +25,15 @@ from .contracts import (
     StepContext,
     ToolCall,
     ToolResult,
-    ToolSpec,
     ToolValidationError,
-    validate_tool_call,
 )
+from .failure_analysis import (
+    analyze_failure,
+    build_final_report,
+    build_plan,
+    extract_goal_target_and_destination,
+)
+from .tool_catalog import ToolCatalog
 
 _SAFE_CODE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _ALLOWED_FAULT_SOURCES = frozenset({"injected_adapter_fault", "natural_backend_fault"})
@@ -94,22 +103,6 @@ def _extract_observation(result: ToolResult) -> dict[str, Any] | None:
     return None
 
 
-def _extract_goal_target_and_destination(goal: Goal) -> tuple[str | None, dict[str, Any] | None]:
-    target = goal.target_object
-    destination = goal.destination
-    if target and destination:
-        return target, destination
-    pred = goal.predicate
-    leaves = pred.get("all", [pred]) if isinstance(pred, dict) else []
-    for leaf in leaves:
-        if isinstance(leaf, dict) and leaf.get("predicate") == "in_region":
-            target = target or (leaf.get("object") if isinstance(leaf.get("object"), str) else None)
-            region = leaf.get("region")
-            if destination is None and isinstance(region, str) and region:
-                destination = {"kind": "region", "region": region}
-    return target, destination
-
-
 def _validate_state_preconditions(call: ToolCall, goal: Goal, observation: dict[str, Any]) -> str | None:
     """Enforce scene-state safety invariants before dispatching a motion tool to the plugin."""
     if "gripper" not in observation or "held_object_id" not in observation or "objects" not in observation:
@@ -122,7 +115,9 @@ def _validate_state_preconditions(call: ToolCall, goal: Goal, observation: dict[
         return "INVALID_OBSERVATION_OBJECTS"
     object_ids = {obj.get("id") for obj in objects if isinstance(obj, dict) and isinstance(obj.get("id"), str)}
 
-    goal_target, goal_destination = _extract_goal_target_and_destination(goal)
+    goal_target, goal_destination = extract_goal_target_and_destination(goal)
+    if goal_target is None or goal_destination is None:
+        return "GOAL_UNGROUNDED"
 
     if call.tool == "pick":
         # Allow start on open/closed or oracle's initial half-open "unknown" ONLY when held_object_id is explicitly None.
@@ -133,29 +128,29 @@ def _validate_state_preconditions(call: ToolCall, goal: Goal, observation: dict[
         target = call.arguments.get("target")
         if target not in object_ids:
             return "TARGET_NOT_IN_SCENE"
-        if goal_target is not None and target != goal_target:
+        if target != goal_target:
             return "TARGET_MISMATCH"
         return None
 
     if call.tool == "place":
         if held_id is None or gripper != "holding":
             return "GRIPPER_EMPTY"
-        if goal_target is not None and held_id != goal_target:
+        if held_id != goal_target:
             return "HELD_OBJECT_MISMATCH"
-        if goal_destination is not None and call.arguments.get("destination") != goal_destination:
+        if call.arguments.get("destination") != goal_destination:
             return "DESTINATION_MISMATCH"
+        return None
+
+    if call.tool == "release":
+        if held_id is None or gripper != "holding":
+            return "GRIPPER_EMPTY"
         return None
 
     return None
 
 
 def _evaluate_verify(verify_result: ToolResult, observation: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
-    """Check outer ToolResult.success, inner output.success, status=='satisfied', and confirmed release.
-
-    Confirmed gripper release requires explicit presence of both `gripper` and `held_object_id`,
-    with `held_object_id is None` and `gripper in {"open", "closed"}` (so startup `unknown` or
-    missing fields never count as confirmed release).
-    """
+    """Check outer ToolResult.success, inner output.success, status=='satisfied', and confirmed release."""
     outer_ok = bool(verify_result.success)
     output = verify_result.output if isinstance(verify_result.output, dict) else {}
     inner_ok = output.get("success") is True
@@ -193,6 +188,22 @@ def _write_trace(trace_path: Path, events: list[dict[str, Any]]) -> None:
             fh.write(json.dumps(event, ensure_ascii=False) + "\n")
 
 
+def _plan_matches_observation(plan: ExecutionPlan, observation: dict[str, Any], goal: Goal) -> bool:
+    """Detect whether external scene changes invalidated the first step of the current plan."""
+    if not plan.steps:
+        return False
+    next_step = plan.steps[0]
+    held_id = observation.get("held_object_id")
+    target, _ = extract_goal_target_and_destination(goal)
+    if next_step.action == "pick":
+        return held_id is None
+    if next_step.action == "place":
+        return held_id == target
+    if next_step.action == "release":
+        return held_id is not None and held_id != target
+    return False
+
+
 def run(
     goal: Goal,
     planner: Planner,
@@ -205,7 +216,7 @@ def run(
     fault_source: str | None = None,
     trace_path: str | Path | None = None,
 ) -> RunResult:
-    """Execute one bounded observe -> plan -> validate -> act -> verify episode."""
+    """Execute one bounded observe -> plan -> validate -> act -> observe -> verify -> replan episode."""
     limits = limits or RunLimits()
     run_id = uuid.uuid4().hex[:12]
     scenario_name = _sanitize_code(scenario or goal.scenario, "tabletop")
@@ -217,9 +228,14 @@ def run(
     events: list[dict[str, Any]] = []
     actions_executed = 0
     pick_attempts = 0
+    obs_seq = 0
     last_step_summary: dict[str, Any] | None = None
     last_verify_summary: dict[str, Any] | None = None
+    last_failure_analysis: FailureAnalysis | None = None
     current_obs: dict[str, Any] | None = None
+    active_plan: ExecutionPlan | None = None
+    steps_taken_log: list[str] = []
+    recovery_log: list[str] = []
 
     def _deadline_exceeded() -> bool:
         return (time.monotonic() - start_monotonic) >= limits.timeout_s
@@ -237,15 +253,35 @@ def run(
         }
 
     def _finish(success: bool, reason: str) -> RunResult:
+        nonlocal active_plan
         safe_reason = _sanitize_code(reason, "stopped")
+        if active_plan is not None:
+            active_plan = ExecutionPlan(
+                version=active_plan.version,
+                goal_summary=active_plan.goal_summary,
+                steps=active_plan.steps,
+                status="completed" if success else "aborted",
+                note=safe_reason,
+            )
+        final_report = build_final_report(
+            success=success,
+            reason=safe_reason,
+            goal=goal,
+            steps_taken=steps_taken_log,
+            recovery_events=recovery_log,
+            last_failure=last_failure_analysis,
+        )
         final_event = {
             **_base_event("final", actions_executed),
             "success": success,
             "reason": safe_reason,
             "steps_executed": actions_executed,
             "pick_attempts": pick_attempts,
+            "obs_seq": obs_seq,
+            "plan": active_plan.to_dict() if active_plan else None,
             "verify": last_verify_summary,
             "observation": _compact_observation(current_obs),
+            "final_report": final_report.to_dict(),
             "elapsed_ms": round((time.monotonic() - start_monotonic) * 1000.0, 2),
         }
         events.append(final_event)
@@ -269,21 +305,31 @@ def run(
             trace_path=trace_str,
             fault_source=safe_fault_source,
             events=tuple(events),
+            plan=active_plan,
+            final_report=final_report,
         )
 
-    # 1. Discover dynamic tool registry and filter planner-facing motion tools.
+    # 1. Dynamic tool discovery ("ручка плагина отдаёт описание доступных тулов").
     try:
-        all_specs = plugin.list_tools()
+        catalog = ToolCatalog.from_plugin(plugin, allowed_motion_tools=limits.allowed_motion_tools)
     except Exception:  # noqa: BLE001
         events.append({**_base_event("error", 0), "error": {"code": "BACKEND_UNAVAILABLE", "retryable": False}})
         return _finish(False, "backend_unavailable")
 
-    allowed_by_name: dict[str, ToolSpec] = {
-        spec.name: spec for spec in all_specs if spec.name in limits.allowed_motion_tools
-    }
-    allowed_tuple = tuple(allowed_by_name[name] for name in sorted(allowed_by_name))
+    if not catalog.has_required_loop_tools():
+        events.append({**_base_event("error", 0), "error": {"code": "MISSING_REQUIRED_TOOLS", "retryable": False}})
+        return _finish(False, "backend_unavailable")
 
-    # 2. Initial observe + independent verify.
+    allowed_tuple = catalog.sorted_motion_specs()
+    events.append({**_base_event("tool_catalog", 0), "catalog": catalog.summary_for_trace()})
+
+    # 2. Check goal grounding completeness (never let blank target_object slip into motion!).
+    goal_target, goal_destination = extract_goal_target_and_destination(goal)
+    if goal_target is None or goal_destination is None:
+        events.append({**_base_event("goal_check", 0), "status": "stopped", "reason": "ambiguous_goal"})
+        return _finish(False, "ambiguous_goal")
+
+    # 3. Initial observe + independent verify.
     obs_res, obs_exc = _safe_invoke(plugin, "observe", {})
     if obs_exc is not None or obs_res is None:
         events.append({**_base_event("initial_observe", 0), "status": "failed", "error": {"code": "BACKEND_UNAVAILABLE", "retryable": False}})
@@ -297,6 +343,7 @@ def run(
             "error": _safe_error_dict(obs_res.error) or {"code": "INVALID_OBSERVATION", "retryable": False},
         })
         return _finish(False, "backend_unavailable")
+    obs_seq = 1
 
     ver_res, ver_exc = _safe_invoke(plugin, "verify", {"predicate": goal.predicate})
     if ver_exc is not None or ver_res is None:
@@ -305,6 +352,7 @@ def run(
     goal_met, last_verify_summary = _evaluate_verify(ver_res, current_obs)
     events.append({
         **_base_event("initial_check", 0),
+        "obs_seq": obs_seq,
         "action_id": _sanitize_code(ver_res.action_id, "unknown"),
         "observation": _compact_observation(current_obs),
         "verify": last_verify_summary,
@@ -314,7 +362,11 @@ def run(
     if goal_met:
         return _finish(True, "goal_satisfied")
 
-    # 3. Main bounded step loop.
+    # 4. Initial plan synthesis ("Анализирует задачу и составляет план").
+    active_plan = build_plan(goal, current_obs, catalog, version=1, status="active")
+    events.append({**_base_event("plan_created", 0), "obs_seq": obs_seq, "plan": active_plan.to_dict()})
+
+    # 5. Main bounded step loop.
     while True:
         if _deadline_exceeded():
             return _finish(False, "timeout_exceeded")
@@ -322,6 +374,35 @@ def run(
             return _finish(False, "action_budget_exhausted")
 
         step_num = actions_executed + 1
+        input_obs_seq = obs_seq
+        input_sim_time_s = (
+            float(current_obs["sim_time_s"])
+            if isinstance(current_obs.get("sim_time_s"), (int, float))
+            else None
+        )
+
+        # Replan if a recoverable failure happened or external state drifted away from the current plan.
+        if active_plan is not None and (last_failure_analysis is not None or not _plan_matches_observation(active_plan, current_obs, goal)):
+            if active_plan.status != "aborted":
+                note = (
+                    last_failure_analysis.recommended_action
+                    if last_failure_analysis is not None
+                    else "state_drift_replan"
+                )
+                active_plan = build_plan(
+                    goal,
+                    current_obs,
+                    catalog,
+                    version=active_plan.version + 1,
+                    status="replanned",
+                    note=note,
+                )
+                events.append({
+                    **_base_event("plan_updated", step_num),
+                    "obs_seq": input_obs_seq,
+                    "plan": active_plan.to_dict(),
+                })
+
         repair_code: str | None = None
         decision: Decision | None = None
         validated_call: ToolCall | None = None
@@ -342,6 +423,9 @@ def run(
                 remaining_actions=limits.max_actions - actions_executed,
                 remaining_pick_attempts=max(0, limits.max_pick_attempts - pick_attempts),
                 format_repair_error=repair_code,
+                obs_seq=input_obs_seq,
+                plan=active_plan,
+                failure_analysis=last_failure_analysis,
             )
             t0 = time.monotonic()
             try:
@@ -350,6 +434,7 @@ def run(
                 planning_ms += (time.monotonic() - t0) * 1000.0
                 events.append({
                     **_base_event("step", step_num),
+                    "input_obs_seq": input_obs_seq,
                     "planning_ms": round(planning_ms, 2),
                     "execution_ms": 0.0,
                     "status": "failed",
@@ -361,6 +446,7 @@ def run(
                 planning_ms += (time.monotonic() - t0) * 1000.0
                 events.append({
                     **_base_event("step", step_num),
+                    "input_obs_seq": input_obs_seq,
                     "planning_ms": round(planning_ms, 2),
                     "execution_ms": 0.0,
                     "status": "failed",
@@ -378,6 +464,7 @@ def run(
             if _deadline_exceeded():
                 events.append({
                     **_base_event("step", step_num),
+                    "input_obs_seq": input_obs_seq,
                     "planning_ms": round(planning_ms, 2),
                     "execution_ms": 0.0,
                     "status": "timeout_before_dispatch",
@@ -389,6 +476,7 @@ def run(
                 stop_reason = _sanitize_code(decision.reason, "planner_stopped")
                 events.append({
                     **_base_event("step", step_num),
+                    "input_obs_seq": input_obs_seq,
                     "decision": {"type": "stop", "reason": stop_reason},
                     "planning_ms": round(planning_ms, 2),
                     "execution_ms": 0.0,
@@ -399,7 +487,7 @@ def run(
 
             call = decision.as_tool_call()
             try:
-                validate_tool_call(call, allowed_by_name)
+                catalog.validate_motion_call(call)
             except ToolValidationError as exc:
                 repair_code = _sanitize_code(exc.code, "INVALID_ARGUMENTS")
                 validated_call = None
@@ -427,6 +515,7 @@ def run(
                 "INVALID_GRIPPER_STATE",
                 "MISSING_OBSERVATION_FIELDS",
                 "INVALID_OBSERVATION_OBJECTS",
+                "GOAL_UNGROUNDED",
             }:
                 reason = "invalid_state_precondition"
             else:
@@ -434,6 +523,7 @@ def run(
             rejected_tool = _sanitize_code(decision.tool, "invalid") if (decision and decision.tool) else None
             events.append({
                 **_base_event("step", step_num),
+                "input_obs_seq": input_obs_seq,
                 "rejected_tool": rejected_tool,
                 "planning_ms": round(planning_ms, 2),
                 "execution_ms": 0.0,
@@ -447,6 +537,7 @@ def run(
         if _deadline_exceeded():
             events.append({
                 **_base_event("step", step_num),
+                "input_obs_seq": input_obs_seq,
                 "tool_call": validated_call.to_dict(),
                 "planning_ms": round(planning_ms, 2),
                 "execution_ms": 0.0,
@@ -459,6 +550,7 @@ def run(
         if validated_call.tool == "pick" and pick_attempts >= limits.max_pick_attempts:
             events.append({
                 **_base_event("step", step_num),
+                "input_obs_seq": input_obs_seq,
                 "tool_call": validated_call.to_dict(),
                 "planning_ms": round(planning_ms, 2),
                 "execution_ms": 0.0,
@@ -482,6 +574,7 @@ def run(
         if fresh_obs is None:
             events.append({
                 **_base_event("step", step_num),
+                "input_obs_seq": input_obs_seq,
                 "action_id": _sanitize_code(act_res.action_id, "unknown") if act_res else None,
                 "tool_call": validated_call.to_dict(),
                 "status": _sanitize_code(act_res.status, "failed") if act_res else "failed",
@@ -492,12 +585,16 @@ def run(
             })
             return _finish(False, "backend_unavailable")
         current_obs = fresh_obs
+        obs_seq += 1
+        output_obs_seq = obs_seq
 
         # Independent verify after fresh observe (also after ambiguous action exception).
         ver_after, ver_after_exc = _safe_invoke(plugin, "verify", {"predicate": goal.predicate})
         if ver_after_exc is not None or ver_after is None:
             events.append({
                 **_base_event("step", step_num),
+                "input_obs_seq": input_obs_seq,
+                "output_obs_seq": output_obs_seq,
                 "action_id": _sanitize_code(act_res.action_id, "unknown") if act_res else None,
                 "tool_call": validated_call.to_dict(),
                 "status": _sanitize_code(act_res.status, "failed") if act_res else "failed",
@@ -511,8 +608,13 @@ def run(
         goal_met, last_verify_summary = _evaluate_verify(ver_after, current_obs)
 
         if act_exc is not None or act_res is None:
+            steps_taken_log.append(f"{step_num}:{validated_call.tool}->exception")
             events.append({
                 **_base_event("step", step_num),
+                "input_obs_seq": input_obs_seq,
+                "input_sim_time_s": input_sim_time_s,
+                "output_obs_seq": output_obs_seq,
+                "plan_version": active_plan.version if active_plan else None,
                 "tool_call": validated_call.to_dict(),
                 "status": "failed",
                 "error": {"code": "BACKEND_EXCEPTION", "retryable": False},
@@ -528,12 +630,37 @@ def run(
             return _finish(False, "action_execution_error")
 
         err_dict = _safe_error_dict(act_res.error)
+        failure_diag: FailureAnalysis | None = None
+        if not act_res.success:
+            failure_diag = analyze_failure(
+                act_res.error,
+                validated_call,
+                current_obs,
+                goal=goal,
+                catalog=catalog,
+                remaining_actions=limits.max_actions - actions_executed,
+                remaining_pick_attempts=max(0, limits.max_pick_attempts - pick_attempts),
+            )
+            last_failure_analysis = failure_diag
+            recovery_log.append(f"step{step_num}:{failure_diag.error_code}->{failure_diag.recommended_action}")
+        else:
+            last_failure_analysis = None
+
+        steps_taken_log.append(
+            f"{step_num}:{validated_call.tool}({act_res.status})"
+        )
+
         step_event = {
             **_base_event("step", step_num),
+            "input_obs_seq": input_obs_seq,
+            "input_sim_time_s": input_sim_time_s,
+            "output_obs_seq": output_obs_seq,
+            "plan_version": active_plan.version if active_plan else None,
             "action_id": _sanitize_code(act_res.action_id, "unknown"),
             "tool_call": validated_call.to_dict(),
             "status": _sanitize_code(act_res.status, "failed"),
             "error": err_dict,
+            "failure_analysis": failure_diag.to_dict() if failure_diag else None,
             "planning_ms": round(planning_ms, 2),
             "execution_ms": round(exec_ms, 2),
             "observation": _compact_observation(current_obs),
@@ -546,6 +673,7 @@ def run(
             "tool_call": validated_call.to_dict(),
             "status": _sanitize_code(act_res.status, "failed"),
             "error": err_dict,
+            "failure_analysis": failure_diag.to_dict() if failure_diag else None,
             "verify_satisfied": goal_met,
         }
 
@@ -556,6 +684,10 @@ def run(
         if goal_met:
             return _finish(True, "goal_satisfied")
 
-        # Stop immediately on structured non-retryable action failure.
-        if not act_res.success and (act_res.error is None or not act_res.error.retryable):
+        # Fatal failure diagnosed by FailureAnalyzer -> stop and explain cleanly.
+        if failure_diag is not None and failure_diag.category == "fatal":
+            if failure_diag.error_code == "GRASP_FAILED" and pick_attempts >= limits.max_pick_attempts:
+                return _finish(False, "pick_budget_exhausted")
+            if failure_diag.recommended_action == "stop_budget_insufficient":
+                return _finish(False, "action_budget_exhausted")
             return _finish(False, "non_retryable_action_error")

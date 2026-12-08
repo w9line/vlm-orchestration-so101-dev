@@ -80,3 +80,51 @@ class SyntheticFirstGraspFaultPlugin:
 
     def close(self) -> None:
         self._inner.close()
+
+
+class SyntheticFirstPlaceObjectLostPlugin:
+    """Wrapper physically releasing the held object on the first place call to simulate OBJECT_LOST."""
+
+    fault_source: str = "injected_adapter_fault"
+
+    def __init__(self, inner: Any, *, fail_place_call_number: int = 1) -> None:
+        self._inner = inner
+        self._fail_place_call_number = fail_place_call_number
+        self._place_calls = 0
+
+    def list_tools(self) -> list[ToolSpec]:
+        return self._inner.list_tools()
+
+    def invoke_tool(self, name: str, arguments: dict[str, Any]) -> ToolResult:
+        if name == "place":
+            self._place_calls += 1
+            if self._place_calls == self._fail_place_call_number:
+                obs_before = self._inner.invoke_tool("observe", {})
+                before_snap = obs_before.output if obs_before.success else None
+                # Physically release in MuJoCo so the cube settles back on the table and gripper is empty.
+                self._inner.invoke_tool("release", {})
+                obs_after = self._inner.invoke_tool("observe", {})
+                after_snap = obs_after.output if obs_after.success else None
+                return ToolResult(
+                    action_id=f"injected-fault-place-lost-{self._place_calls}",
+                    tool="place",
+                    success=False,
+                    status="failed",
+                    duration_ms=0.0,
+                    state_before=before_snap,
+                    state_after=after_snap,
+                    error=ErrorInfo(
+                        code="OBJECT_LOST",
+                        message="Synthetic object lost during transfer (injected_adapter_fault)",
+                        retryable=False,
+                        details={
+                            "fault_source": self.fault_source,
+                            "synthetic_interface_fault": True,
+                            "attempt": self._place_calls,
+                        },
+                    ),
+                )
+        return self._inner.invoke_tool(name, arguments)
+
+    def close(self) -> None:
+        self._inner.close()

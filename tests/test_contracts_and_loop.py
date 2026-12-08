@@ -78,8 +78,10 @@ def test_deterministic_mock_transfer_succeeds_and_writes_jsonl_trace(tmp_path: P
     assert [name for name, _ in plugin.motion_calls] == ["pick", "place"]
 
     lines = [json.loads(line) for line in trace_file.read_text(encoding="utf-8").splitlines()]
-    assert lines[0]["event_type"] == "initial_check"
-    assert lines[0]["verify"]["goal_satisfied"] is False
+    initial_check = next(ev for ev in lines if ev["event_type"] == "initial_check")
+    assert initial_check["verify"]["goal_satisfied"] is False
+    assert lines[0]["event_type"] == "tool_catalog"
+    assert any(ev["event_type"] == "plan_created" for ev in lines)
     assert lines[-1]["event_type"] == "final"
     assert lines[-1]["success"] is True
     assert lines[-1]["verify"]["goal_satisfied"] is True

@@ -41,8 +41,8 @@ def test_seed0_nominal_red_cube_transfer_to_left(tmp_path: Path) -> None:
     assert result.final_verify["gripper_released"] is True
 
     events = [json.loads(line) for line in trace_file.read_text(encoding="utf-8").splitlines()]
-    assert events[0]["event_type"] == "initial_check"
-    assert events[0]["verify"]["goal_satisfied"] is False
+    initial_check = next(ev for ev in events if ev["event_type"] == "initial_check")
+    assert initial_check["verify"]["goal_satisfied"] is False
     step_tools = [ev["tool_call"]["tool"] for ev in events if ev["event_type"] == "step"]
     assert step_tools == ["pick", "place"]
     assert events[-1]["event_type"] == "final"

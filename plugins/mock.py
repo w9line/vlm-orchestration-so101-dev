@@ -7,7 +7,7 @@ from typing import Any
 from orchestrator.contracts import ErrorInfo, ToolResult, ToolSpec
 
 
-def default_oracle_tool_specs() -> list[ToolSpec]:
+def default_oracle_tool_specs(*, include_release: bool = False) -> list[ToolSpec]:
     """Return canonical tool specs matching so101-oracle-backend@234b140."""
     empty = {"type": "object", "properties": {}, "additionalProperties": False}
     region_dest = {
@@ -33,7 +33,7 @@ def default_oracle_tool_specs() -> list[ToolSpec]:
         "additionalProperties": False,
     }
     place_destination = {"oneOf": [region_dest, object_dest, relative_dest]}
-    return [
+    specs = [
         ToolSpec(
             name="observe",
             description="Read current full world state.",
@@ -83,6 +83,17 @@ def default_oracle_tool_specs() -> list[ToolSpec]:
             errors=("INVALID_ARGUMENT",),
         ),
     ]
+    if include_release:
+        specs.append(
+            ToolSpec(
+                name="release",
+                description="Open the gripper and release the held object in place.",
+                input_schema=empty,
+                preconditions=("gripper must hold an object",),
+                errors=("GRIPPER_EMPTY", "RELEASE_FAILED"),
+            )
+        )
+    return specs
 
 
 class MockOraclePlugin:
@@ -94,9 +105,12 @@ class MockOraclePlugin:
         seed: int = 0,
         initial_region: str = "center",
         fail_pick_attempts: set[int] | None = None,
+        fail_place_object_lost_attempts: set[int] | None = None,
         fail_observe_after_step: int | None = None,
         verify_status_override: str | None = None,
         keep_holding_after_place: bool = False,
+        enable_release: bool = False,
+        extra_objects: list[dict[str, Any]] | None = None,
     ) -> None:
         self.seed = seed
         self.closed = False
@@ -104,10 +118,13 @@ class MockOraclePlugin:
         self.motion_calls: list[tuple[str, dict[str, Any]]] = []
         self._action_seq = 0
         self._pick_count = 0
+        self._place_count = 0
         self._fail_pick_attempts = set(fail_pick_attempts or ())
+        self._fail_place_object_lost_attempts = set(fail_place_object_lost_attempts or ())
         self._fail_observe_after_step = fail_observe_after_step
         self._verify_status_override = verify_status_override
         self._keep_holding_after_place = keep_holding_after_place
+        self._enable_release = enable_release
         self._sim_time_s = 0.0
         self._held_object_id: str | None = None
         self._gripper: str = "open"
@@ -132,10 +149,33 @@ class MockOraclePlugin:
                 "stable": True,
                 "position_m": [0.22, -0.10, 0.02],
             },
+            "blue_cube_01": {
+                "id": "blue_cube_01",
+                "name": "blue cube",
+                "kind": "cube",
+                "color": "blue",
+                "region": "center",
+                "held": False,
+                "stable": True,
+                "position_m": [0.20, 0.05, 0.02],
+            },
+            "yellow_cube_01": {
+                "id": "yellow_cube_01",
+                "name": "yellow cube",
+                "kind": "cube",
+                "color": "yellow",
+                "region": "center",
+                "held": False,
+                "stable": True,
+                "position_m": [0.25, 0.05, 0.02],
+            },
         }
+        for obj in extra_objects or ():
+            obj_copy = copy.deepcopy(obj)
+            self._objects[obj_copy["id"]] = obj_copy
 
     def list_tools(self) -> list[ToolSpec]:
-        return default_oracle_tool_specs()
+        return default_oracle_tool_specs(include_release=self._enable_release)
 
     def _next_action_id(self) -> str:
         self._action_seq += 1
@@ -269,7 +309,37 @@ class MockOraclePlugin:
                 output={"held_object_id": target},
             )
 
+        if name == "release":
+            if self._held_object_id is None:
+                return ToolResult(
+                    action_id=action_id,
+                    tool="release",
+                    success=False,
+                    status="failed",
+                    duration_ms=2.0,
+                    state_before=before,
+                    state_after=self._snapshot(),
+                    error=ErrorInfo(code="GRIPPER_EMPTY", message="release requires a held object", retryable=False),
+                )
+            obj_id = self._held_object_id
+            self._held_object_id = None
+            self._gripper = "open"
+            self._objects[obj_id]["held"] = False
+            self._objects[obj_id]["stable"] = True
+            after = self._snapshot()
+            return ToolResult(
+                action_id=action_id,
+                tool="release",
+                success=True,
+                status="completed",
+                duration_ms=2.0,
+                state_before=before,
+                state_after=after,
+                output={"object_id": obj_id},
+            )
+
         if name == "place":
+            self._place_count += 1
             if self._held_object_id is None:
                 return ToolResult(
                     action_id=action_id,
@@ -281,8 +351,28 @@ class MockOraclePlugin:
                     state_after=self._snapshot(),
                     error=ErrorInfo(code="GRIPPER_EMPTY", message="cannot place without held object", retryable=False),
                 )
-            dest = arguments["destination"]
             obj_id = self._held_object_id
+            if self._place_count in self._fail_place_object_lost_attempts:
+                # Simulate physical drop in place (matches OracleBackend: retryable=False!).
+                self._held_object_id = None
+                self._gripper = "open"
+                self._objects[obj_id]["held"] = False
+                self._objects[obj_id]["stable"] = True
+                return ToolResult(
+                    action_id=action_id,
+                    tool="place",
+                    success=False,
+                    status="failed",
+                    duration_ms=2.0,
+                    state_before=before,
+                    state_after=self._snapshot(),
+                    error=ErrorInfo(
+                        code="OBJECT_LOST",
+                        message="object was lost during transfer",
+                        retryable=False,
+                    ),
+                )
+            dest = arguments["destination"]
             if dest.get("kind") == "region":
                 self._objects[obj_id]["region"] = dest["region"]
             if not self._keep_holding_after_place:

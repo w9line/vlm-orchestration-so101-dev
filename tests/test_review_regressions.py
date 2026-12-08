@@ -241,8 +241,8 @@ def test_gripper_unknown_on_start_is_not_confirmed_release_and_missing_fields_bl
 
     result = run(goal, DeterministicPlanner(), plugin)
     assert result.success is True
-    assert result.events[0]["event_type"] == "initial_check"
-    assert result.events[0]["verify"]["gripper_released"] is False
+    initial_check = next(ev for ev in result.events if ev["event_type"] == "initial_check")
+    assert initial_check["verify"]["gripper_released"] is False
     assert result.final_verify is not None
     assert result.final_verify["gripper_released"] is True
 
