@@ -221,12 +221,18 @@
 
     .telemetry-bar {
       display: grid;
-      grid-template-columns: repeat(4, 1fr);
+      grid-template-columns: repeat(4, minmax(0, 1fr));
       gap: 8px;
       margin-top: 12px;
     }
 
+    .report-box .telemetry-bar {
+      grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+    }
+
     .metric {
+      min-width: 0;
+      overflow: hidden;
       background: var(--panel-2);
       border: 1px solid var(--border);
       border-radius: 8px;
@@ -247,6 +253,11 @@
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
+    }
+
+    .report-box .metric .v {
+      white-space: normal;
+      word-break: break-word;
     }
 
     .frame-strip {
@@ -1104,7 +1115,9 @@
           const repPart = hadRepair ? ` · ремонтов: ${ev.format_repairs}` : "";
           const framePart = ev.frame_attached ? ` · PNG(${ev.frame_camera})` : "";
           details = `попыток=${ev.attempts_made ?? 1}${repPart}${framePart} · ${ev.latency_ms ?? 0}ms${costPart}`;
-          if (Array.isArray(ev.attempt_diagnostics) && ev.attempt_diagnostics.some((d) => d.status !== "ok")) {
+          if (ev.error_detail) {
+            diagHtml = `<div class="ev-diag"><strong>Причина сбоя API/сети:</strong> ${esc(ev.error_detail)}</div>`;
+          } else if (Array.isArray(ev.attempt_diagnostics) && ev.attempt_diagnostics.some((d) => d.status !== "ok")) {
             const bad = ev.attempt_diagnostics.filter((d) => d.status !== "ok")
               .map((d) => `#${d.attempt}: ${d.error_code} [${d.schema_field || "-"}] finish=${d.finish_reason}`)
               .join("; ");

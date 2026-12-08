@@ -70,6 +70,39 @@ def encode_rgb8_base64_to_png_data_url(rgb_b64: str, width: int, height: int) ->
     return "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
 
 
+_KEY_REDACT_RE = re.compile(r"sk-[A-Za-z0-9_-]{6,}")
+
+
+def describe_transport_error(exc: Exception) -> str:
+    """Build a concise, secret-redacted diagnostic string for transport/HTTP failures."""
+    if isinstance(exc, urllib.error.HTTPError):
+        detail = ""
+        try:
+            raw = exc.read(512)
+            if isinstance(raw, bytes) and raw:
+                text = raw.decode("utf-8", errors="replace").strip()
+                try:
+                    parsed = json.loads(text)
+                    if isinstance(parsed, dict):
+                        err_obj = parsed.get("error")
+                        if isinstance(err_obj, dict) and err_obj.get("message"):
+                            detail = str(err_obj["message"]).strip()
+                        elif parsed.get("message"):
+                            detail = str(parsed["message"]).strip()
+                        elif parsed.get("detail"):
+                            detail = str(parsed["detail"]).strip()
+                except Exception:  # noqa: BLE001
+                    detail = text
+        except Exception:  # noqa: BLE001
+            detail = ""
+        detail = _KEY_REDACT_RE.sub("sk-***", " ".join(detail.split()))[:160]
+        reason = _KEY_REDACT_RE.sub("sk-***", str(getattr(exc, "reason", "") or "").strip())[:60]
+        base = f"HTTP {exc.code}" + (f" {reason}" if reason else "")
+        return f"{base}: {detail}" if detail else base
+    raw_msg = _KEY_REDACT_RE.sub("sk-***", " ".join(str(exc).split()))[:160]
+    return f"{type(exc).__name__}: {raw_msg}" if raw_msg else type(exc).__name__
+
+
 def _default_http_post(url: str, payload: dict[str, Any], headers: dict[str, str], timeout_s: float) -> dict[str, Any]:
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
@@ -383,8 +416,11 @@ class VLMPlanner:
             attempt_entry["latency_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
             attempt_entry["status"] = "transport_error"
             if isinstance(exc, PlannerTransportError):
+                attempt_entry["error_detail"] = str(exc)
                 raise
-            raise PlannerTransportError("vlm_transport_error", f"{type(exc).__name__}") from exc
+            detail = describe_transport_error(exc)
+            attempt_entry["error_detail"] = detail
+            raise PlannerTransportError("vlm_transport_error", detail) from exc
         attempt_entry["latency_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
         if not isinstance(response, dict):
             attempt_entry["status"] = "invalid_transport_response"

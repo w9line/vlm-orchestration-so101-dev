@@ -710,3 +710,35 @@ def test_role_validation_diagnostics_record_attempt_field_code_and_finish_reason
     assert raw_secret_snippet not in json.dumps(err.attempt_diagnostics)
 
 
+def test_role_client_exposes_redacted_http_status_on_transport_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    from email.message import Message
+
+    monkeypatch.setenv("ROUTERAI_API_KEY", "sk-secret-key-99887766")
+    cfg = RoleRoutingConfig.from_env(profile="routerai").with_override("decompose", frame_mode="none")
+
+    def _http_401(*_args: Any) -> dict[str, Any]:
+        body = io.BytesIO(b'{"error":{"message":"Invalid key sk-secret-key-99887766 provided"}}')
+        raise urllib.error.HTTPError(
+            "https://routerai.ru/api/v1/chat/completions",
+            401,
+            "Unauthorized",
+            Message(),
+            body,
+        )
+
+    client = VLMRoleClient(cfg, transport=_http_401)
+    with pytest.raises(PlannerTransportError) as exc_info:
+        client.decide(
+            "decompose",
+            RoleRequest(role="decompose", payload={"instruction": "Move red cube to left", "scene_state": _sample_scene()}),
+        )
+    assert exc_info.value.code == "vlm_transport_error"
+    assert "HTTP 401" in str(exc_info.value)
+    assert "sk-secret-key-99887766" not in str(exc_info.value)
+    assert "HTTP 401" in client.call_history[0]["error_detail"]
+    assert "sk-secret-key-99887766" not in client.call_history[0]["error_detail"]
+
+

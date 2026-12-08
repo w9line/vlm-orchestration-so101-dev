@@ -143,6 +143,7 @@ class WorkflowState:
     recovery_log: list[str] = field(default_factory=list)
     last_verify_summary: dict[str, Any] | None = None
     last_failure_analysis: FailureAnalysis | None = None
+    last_transport_detail: str | None = None
 
 
 def run_workflow(
@@ -240,6 +241,15 @@ def run_workflow(
                 last_failure=last_fail,
             )
         )
+        if not success and state is not None and state.last_transport_detail:
+            detail_clean = state.last_transport_detail.strip()[:200]
+            if detail_clean and detail_clean not in final_report.explanation:
+                from dataclasses import replace as _dc_replace
+
+                final_report = _dc_replace(
+                    final_report,
+                    explanation=f"{final_report.explanation} ({detail_clean})",
+                )
         exec_plan = None
         if state is not None and state.active_task_plan is not None:
             plan_steps = tuple(
@@ -347,7 +357,35 @@ def run_workflow(
         except PlannerTransportError as exc:
             if hook_debits_in_call == 0:
                 state.role_calls_used += 1
-            return None, "timeout_exceeded" if exc.code == "timeout_exceeded" else "vlm_transport_error"
+            reason_code = "timeout_exceeded" if exc.code == "timeout_exceeded" else "vlm_transport_error"
+            raw_detail = str(exc).strip()
+            detail = raw_detail[:200] if raw_detail else reason_code
+            state.last_transport_detail = detail
+            model_name = (
+                decider.routing.for_role(role).model
+                if isinstance(decider, VLMRoleClient)
+                else getattr(decider, "mode", "unknown")
+            )
+            _emit(
+                {
+                    **_base_event("role_decision", state.actions_executed),
+                    "role": role,
+                    "status": "failed",
+                    "reason": reason_code,
+                    "model": sanitize_code(model_name, "unknown"),
+                    "subtask_id": subtask_id,
+                    "canonical_goal_key": list(goal_key) if goal_key else None,
+                    "task_plan_version": state.task_plan_version,
+                    "tool_plan_version": state.tool_plan_version,
+                    "obs_seq": state.obs_seq,
+                    "attempts_made": max(1, hook_debits_in_call),
+                    "format_repairs": 0,
+                    "error_code": exc.code,
+                    "error_detail": detail,
+                    "output": None,
+                }
+            )
+            return None, reason_code
         except RoleValidationError as exc:
             if hook_debits_in_call == 0 and exc.code != "ROLE_CALL_BUDGET_EXHAUSTED":
                 state.role_calls_used += 1

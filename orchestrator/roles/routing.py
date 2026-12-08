@@ -17,6 +17,7 @@ from ..planners.vlm import (
     _default_http_post,
     _extract_json_object,
     _host_of,
+    describe_transport_error,
     resolve_profile_defaults,
 )
 from .contracts import (
@@ -388,8 +389,11 @@ class VLMRoleClient:
                 attempt_entry["latency_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
                 attempt_entry["status"] = "transport_error"
                 if isinstance(exc, PlannerTransportError):
+                    attempt_entry["error_detail"] = str(exc)
                     raise
-                raise PlannerTransportError("vlm_transport_error", f"{type(exc).__name__}") from exc
+                detail = describe_transport_error(exc)
+                attempt_entry["error_detail"] = detail
+                raise PlannerTransportError("vlm_transport_error", detail) from exc
 
             attempt_ms = (time.monotonic() - t0) * 1000.0
             total_latency_ms += attempt_ms
