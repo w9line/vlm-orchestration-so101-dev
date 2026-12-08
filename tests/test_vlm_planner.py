@@ -155,3 +155,44 @@ def test_vlm_planner_recovery_after_injected_grasp_failure() -> None:
     assert result.success is True
     assert result.steps_executed == 3
     assert result.pick_attempts == 2
+
+
+def test_vlm_planner_receives_plan_obs_seq_failure_analysis_and_can_release_foreign_object() -> None:
+    recorded_user_jsons: list[dict[str, Any]] = []
+    responses = iter(
+        [
+            '{"type":"tool_call","tool":"release","arguments":{}}',
+            '{"type":"tool_call","tool":"pick","arguments":{"target":"red_cube_01"}}',
+            '{"type":"tool_call","tool":"pick","arguments":{"target":"red_cube_01"}}',
+            '{"type":"tool_call","tool":"place","arguments":{"destination":{"kind":"region","region":"left"}}}',
+        ]
+    )
+
+    def _fake_transport(url: str, payload: dict[str, Any], headers: dict[str, str], timeout_s: float) -> dict[str, Any]:
+        recorded_user_jsons.append(json.loads(payload["messages"][1]["content"]))
+        return {"choices": [{"message": {"content": next(responses)}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}
+
+    cfg = VLMConfig(base_url="https://routerai.ru/api/v1", model="google/gemini-3.1-flash-lite", frame_mode="none")
+    planner = VLMPlanner(cfg, transport=_fake_transport)
+    base = MockOraclePlugin(seed=0, enable_release=True)
+    base._held_object_id = "blue_cube_01"
+    base._gripper = "holding"
+    base._objects["blue_cube_01"]["held"] = True
+    plugin = SyntheticFirstGraspFaultPlugin(base, fail_pick_call_number=1)
+    goal = build_transfer_goal("Move red_cube_01 to left", "red_cube_01", "left")
+
+    result = run(
+        goal,
+        planner,
+        plugin,
+        limits=RunLimits(max_actions=6, max_pick_attempts=2),
+        fault_source="injected_adapter_fault",
+    )
+
+    assert result.success is True
+    assert [s["obs_seq"] for s in recorded_user_jsons] == [1, 2, 3, 4]
+    assert recorded_user_jsons[0]["active_plan"]["steps"][0]["action"] == "release"
+    assert recorded_user_jsons[2]["failure_analysis"]["error_code"] == "GRASP_FAILED"
+    assert recorded_user_jsons[2]["active_plan"]["status"] == "replanned"
+    assert len(planner.usage_history) == 4
+

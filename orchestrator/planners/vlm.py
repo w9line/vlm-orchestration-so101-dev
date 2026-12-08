@@ -179,8 +179,10 @@ SYSTEM_PROMPT = (
     '2) {"type":"stop","reason":"<short_snake_case_reason>"}\n'
     "Rules:\n"
     "- Choose ONLY one tool from allowed_tools and match its JSON Schema strictly (no extra keys).\n"
-    "- Use ONLY object IDs present in scene_state.objects.\n"
-    "- Never call pick when held_object_id is already set; if holding the target object, call place.\n"
+    "- Use ONLY object IDs present in scene_state.objects and matching goal_predicate.\n"
+    "- Follow active_plan and failure_analysis when recovering from a step failure.\n"
+    "- Never call pick when held_object_id is already set.\n"
+    "- If holding the target object, call place. If holding a DIFFERENT object and release is in allowed_tools, call release first.\n"
     "- If the goal is ambiguous, target is missing, or state is incompatible, return type='stop'.\n"
     "- Goal verification is performed externally by the orchestrator; do not invent verify/observe calls."
 )
@@ -215,12 +217,15 @@ class VLMPlanner:
         return _default_http_get(url, self._headers(), self.config.timeout_s)
 
     def build_messages(self, context: StepContext) -> list[dict[str, Any]]:
-        """Build Chat Completions messages with goal text and scene state in separate fields."""
+        """Build Chat Completions messages with goal text, active plan, failure diagnosis, and live state."""
         user_payload: dict[str, Any] = {
             "goal_instruction": context.instruction,
             "goal_predicate": context.goal.predicate,
+            "obs_seq": context.obs_seq,
             "scene_state": _compact_state_for_prompt(context.observation),
+            "active_plan": context.plan.to_dict() if context.plan is not None else None,
             "last_step": context.last_step,
+            "failure_analysis": context.failure_analysis.to_dict() if context.failure_analysis is not None else None,
             "budgets": {
                 "step_index": context.step_index,
                 "remaining_actions": context.remaining_actions,
