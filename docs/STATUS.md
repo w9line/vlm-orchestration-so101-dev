@@ -1,24 +1,27 @@
 # Статус проекта (`docs/STATUS.md`)
 
-Последнее обновление: 2026-12-07 · ветка `feat/oracle-agent-loop`
+Последнее обновление: 2026-12-08 · ветка `feat/oracle-agent-loop`
 
 ## Подтверждённые этапы
-- [x] **Этап 1 — Контракты и каркас цикла (`5ab3cfb`):** определены порты (`RobotPlugin`, `Planner`), `Goal`, `Decision`, `RunLimits`, `RunResult`, строгий валидатор схем до dispatch, детерминированный цикл `orchestrator/loop.py`, `DeterministicPlanner`, `MockOraclePlugin`, CLI и быстрые unit-тесты без MuJoCo/сети.
-- [x] **Этап 2 — Первый сквозной прогон в MuJoCo (`3fbaa10`):** подключён `so101-oracle-backend@234b1404f5febf08d888aa3992957b3b0c68f4e1` через `plugins/oracle.py`, выполнен перенос `red_cube_01` в `left` на `seed=0` (`initial verify: false` -> `pick` -> `place` -> `final verify: true`, `gripper_released: true`), журнал сохранён в `artifacts/traces/seed0_nominal_transfer.jsonl`.
-- [x] **Этап 3 — Ограниченное восстановление (`4f61ff3`):** добавлен режим `injected_adapter_fault` (`SyntheticFirstGraspFaultPlugin`, `--backend oracle-fault`), регрессии в `tests/test_recovery.py` и MuJoCo-прогон восстановления на `seed=0` (`artifacts/traces/seed0_injected_fault_recovery.jsonl`).
-- [x] **Этап 4 — VLM-планировщик (`google/gemini-3.1-flash-lite` через RouterAI):**
-  - Основной профиль VLM переключён с DeepSeek Flash на **RouterAI** (`https://routerai.ru/api/v1`, ID `google/gemini-3.1-flash-lite`, ключ через локальный `MTR_API_KEY`); резервный профиль `qwen4-35b-a3b-uncensored` и `DeterministicPlanner` (для офлайн-тестов и сравнения) сохранены.
-  - Закрыты все 6 замечаний ревью Codex (4 × P1, 2 × P2) и разведение `gripper="unknown"` vs `gripper_released`; проверено **28/28** быстрых unit-тестов (`-m "not mujoco"`) и **30/30** полных тестов (с MuJoCo).
-  - **Живой VLM-прогон (`google/gemini-3.1-flash-lite`, RouterAI, `frame_mode=front`, `seed=0`):**
-    - `GET /models`: `1422 ms`, `target_model_listed: true` (622 модели).
-    - **Слепая визуальная проверка (2 кадра MuJoCo без текстовой телеметрии):** `2/2` (`passed: true`): до захвата → `pick(red_cube_01)` (`11.30 s`), в удержании → `place(left)` (`2.70 s`).
-    - **Сквозное восстановление (`injected_adapter_fault`):** `pick (GRASP_FAILED)` → свежее `observe` → `pick (completed)` → `place (completed)` → `final_verify: satisfied, gripper_released: true, goal_satisfied: true`.
-    - **Задержка и стоимость recovery-эпизода:** `9.77 s` (весь smoke: `26.89 s`), 3 запроса, `6248` токенов (`6180` prompt + `68` completion), `reported_cost: 0.178521 ₽`.
-    - *(Ранее Codex на `2ffb40b` также подтвердил `3/3` кадров и `verify=true` за `36.5 s`, ~`0.13 ₽`.)*
-- [ ] **Этап 5 — Сравнительный бенчмарк (10 seed, цель ≥8/10):** ожидает согласования протокола сбоя, списка seed и лимитов с Владом и Ваней.
+- [x] **Этап 1 — Базовые контракты и каркас (`5ab3cfb` → `635860e`):** определены порты (`RobotPlugin`, `Planner`), строгий `Decision.from_dict`, `ToolCatalog`, `GoalResolver` (привязка к живому `observe()` с отловом дубликатов цветов/падежей/неподдерживаемых целей) и контракты плана/сбоя `v0.3`.
+- [x] **Этап 2 — MuJoCo-адаптер и полный цикл по схеме Miro (`3fbaa10` → `22cb904`):** подключён `so101-oracle-backend@234b1404f5febf08d888aa3992957b3b0c68f4e1`, добавлены `FailureAnalyzer` (включая перепланирование `OBJECT_LOST` несмотря на `retryable=False` в бэкенде), явный `ExecutionPlan`, авто-`release` чужого объекта в захвате, `obs_seq` в трассах и `FinalReport`.
+- [x] **Этап 3 — Обновлённый VLM-планировщик (`afd7ef7` → `5881f6c`):** `VLMPlanner` (`google/gemini-3.1-flash-lite` через RouterAI + резерв `local_qwen`) получает динамический каталог тулов (включая `release`), `active_plan`, `obs_seq`, `failure_analysis` и свежий PNG с камеры; `vlm_smoke.py` формирует список объектов сцены динамически.
+- [x] **Этап 4 — Расширенная проверка поведения, сбоев и реального MuJoCo (`4daeabe`):**
+  - **53/53 теста пройдены (`pytest -v`, 5.52 s):** `45/45` быстрых офлайн-тестов (`-m "not mujoco"`) + `8/8` интеграционных тестов в реальном MuJoCo:
+    - разные цели на одной сцене `seed=0`: `red_cube_01 → left` и `yellow_cube_01 → right` (`goal_satisfied: true`);
+    - разные seed: `seed=2` (`green_cube_01 → right`), `seed=3` (`red_cube_01 → left`), `seed=4` (`blue_cube_01 → right`);
+    - **естественное восстановление в MuJoCo без инъекции:** `seed=4` (`yellow_cube_01 → left`, естественный `GRASP_FAILED` на 1-м захвате → повторный `pick` → `place` → `verify=true`, `fault_source=None`);
+    - синтетический `GRASP_FAILED` на `seed=0` (`artifacts/traces/seed0_injected_fault_recovery.jsonl`);
+    - синтетический физический `OBJECT_LOST` (через `release` на 1-м `place`, `retryable=False` от бэкенда) на `seed=0` (`artifacts/traces/seed0_injected_object_lost_recovery.jsonl`);
+    - авто-`release` чужого предмета (`yellow_cube_01`) → `pick(red_cube_01)` → `place(left)` → `verify=true` в реальном MuJoCo на `seed=0`.
+- [x] **Живые проверки VLM (`google/gemini-3.1-flash-lite` через RouterAI, `frame_mode=front`, `seed=0`):**
+  - **Слепая проверка зрения (2 кадра MuJoCo без телеметрии):** `2/2` (`pick` до захвата → `place` в удержании).
+  - **Сквозное восстановление `GRASP_FAILED`:** `pick(failed)` → `pick(completed)` → `place(completed)` → `goal_satisfied: true` (`9.77 s` / `43.33 s`, ~`0.08–0.18 ₽`).
+  - **Сквозное восстановление `OBJECT_LOST`:** `pick(ok)` → `place(OBJECT_LOST)` → перепланирование `pick(ok)` → `place(ok)` → `goal_satisfied: true` (`4` запроса, `9579` токенов, `0.2716 ₽`).
+  - **Другая цель на том же `seed=0` (`Move yellow cube to right`):** `pick(yellow_cube_01)` → `place(right)` → `goal_satisfied: true` (`15.08 s`, `2` запроса, `4650` токенов, `0.1320 ₽`).
+- [ ] **Этап 5 — Сравнительный бенчмарк (10 seed, цель ≥8/10) и локальное демо:** ожидает согласования протокола сбоя и 10 seed с Владом и Ваней.
 
-## Незакрытые зависимости
-1. **Протокол сбоя для защиты (Влад / Ваня):** согласовать способ воспроизводимого первого отказа на 10 парах прогонов, список seed и финальный лимит попыток (синтетический `injected_adapter_fault` маркируется отдельно от естественного физического сбоя).
-2. **Естественный сбой `seed=0`:** запросить точный исторический trace из `PROGRESS.md` бэкенда для сверки на ревизии `234b140`.
-3. **VLM API:** подтвердить рабочий endpoint (API организаторов или запасной `qwen4-35b-a3b-uncensored`).
-4. **Физический стенд SO-101:** отдельная задача после подтверждения стенда и интерфейса.
+## Известные ограничения
+1. **Проходимость разных кубиков в `so101-oracle-backend@234b140`:** в ходе проверки `seeds 0..4` подтверждено, что `blue_cube_01` на `seeds 0..3` даёт `TARGET_UNREACHABLE`/`GRASP_FAILED`, а `green_cube_01` на `seed=0` даёт `GRASP_FAILED` + `OBJECT_LOST` на `place` (исчерпывая `max_pick_attempts=2`). Эти ограничения физики бэкенда фиксируются честно и не маскируются оркестратором.
+2. **Объём следующей итерации:** одиночные переносы кубиков в регионы (`left`/`center`/`right`) полностью отлажены; контейнер (`green_container_01`) и многообъектная сортировка вынесены в расширение при необходимости.
+3. **Физический стенд SO-101 и бенчмарк 8/10:** требуют отдельного адаптера стенда и согласованного командой протокола сбоев.
