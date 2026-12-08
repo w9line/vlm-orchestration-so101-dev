@@ -8,11 +8,8 @@ from typing import Any
 from ..contracts import ErrorInfo, ToolCall
 from ..failure_analysis import analyze_failure
 from ..goal_resolver import (
-    _COLOR_PATTERNS,
-    _NEGATION_PATTERNS,
-    _UNSUPPORTED_PATTERNS,
     build_transfer_goal,
-    resolve_goal_from_observation,
+    resolve_mission_from_observation,
 )
 from ..tool_catalog import ToolCatalog
 from .contracts import (
@@ -29,85 +26,31 @@ from .contracts import (
     ToolPlan,
 )
 
-_CLAUSE_SPLIT_RE = re.compile(
-    r"(?:\band\s+then\b|\bthen\b|\bafter\s+that\b|(?<!\w)потом(?!\w)|(?<!\w)затем(?!\w)|,|\band\b|(?<!\w)и(?!\w)|;)",
-    flags=re.IGNORECASE,
-)
-
 
 def _decompose_ordered_subtasks(instruction: str, observation: dict[str, Any], version: int) -> TaskPlan:
-    raw = instruction.strip()
-    if not raw:
-        return TaskPlan(status="rejected", task_plan_version=version, subtasks=(), reason="ambiguous_goal")
-
-    text = re.sub(r"\s+", " ", raw.lower().replace("’", "'"))
-    for neg in _NEGATION_PATTERNS:
-        if re.search(neg, text):
-            return TaskPlan(status="rejected", task_plan_version=version, subtasks=(), reason="unsupported_goal")
-    for pat in _UNSUPPORTED_PATTERNS:
-        if re.search(pat, text):
-            return TaskPlan(status="rejected", task_plan_version=version, subtasks=(), reason="unsupported_goal")
-
-    # First check if there are multiple sequential clauses (e.g. "first red to left, then blue to right").
-    clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(raw) if c and c.strip()]
-    resolved_clauses: list[tuple[str, str, str]] = []  # (clause_text, target_id, region)
-
-    if len(clauses) > 1:
-        matched_colors_total = {
-            c for c, pats in _COLOR_PATTERNS.items() if any(re.search(p, text) for p in pats)
-        }
-        matched_ids_total = re.findall(r"\b[a-z]+_cube_\d+\b", text)
-        if len(matched_colors_total) > 1 or len(dict.fromkeys(matched_ids_total)) > 1:
-            for clause in clauses:
-                res = resolve_goal_from_observation(clause, observation)
-                if res.goal is not None and res.goal.target_object and res.goal.destination:
-                    region = str(res.goal.destination.get("region", ""))
-                    resolved_clauses.append((clause, res.goal.target_object, region))
-            if len(resolved_clauses) == len(clauses) and 1 <= len(resolved_clauses) <= 2:
-                seen_targets = {tid for _, tid, _ in resolved_clauses}
-                if len(seen_targets) != len(resolved_clauses):
-                    return TaskPlan(
-                        status="rejected",
-                        task_plan_version=version,
-                        subtasks=(),
-                        reason="unsupported_goal",
-                    )
-                subtasks = tuple(
-                    SubtaskSpec(
-                        subtask_id=f"s{idx + 1}",
-                        instruction=clause_txt,
-                        target_object=tid,
-                        destination={"kind": "region", "region": reg},
-                    )
-                    for idx, (clause_txt, tid, reg) in enumerate(resolved_clauses)
-                )
-                return TaskPlan(
-                    status="ok",
-                    task_plan_version=version,
-                    subtasks=subtasks,
-                    reason="ordered_multi_transfer",
-                )
-            return TaskPlan(status="rejected", task_plan_version=version, subtasks=(), reason="ambiguous_goal")
-
-    single = resolve_goal_from_observation(raw, observation)
-    if single.goal is None or not single.goal.target_object or not single.goal.destination:
+    res = resolve_mission_from_observation(instruction, observation, max_subtasks=2)
+    if not res.goals:
         return TaskPlan(
             status="rejected",
             task_plan_version=version,
             subtasks=(),
-            reason=single.reason or "ambiguous_goal",
+            reason=res.reason or "ambiguous_goal",
         )
-    subtask = SubtaskSpec(
-        subtask_id="s1",
-        instruction=raw,
-        target_object=single.goal.target_object,
-        destination={"kind": "region", "region": str(single.goal.destination["region"])},
+    subtasks = tuple(
+        SubtaskSpec(
+            subtask_id=f"s{idx + 1}",
+            instruction=goal.instruction,
+            target_object=goal.target_object or "",
+            destination=dict(goal.destination or {"kind": "region", "region": "left"}),
+        )
+        for idx, goal in enumerate(res.goals)
     )
+    reason = "ordered_multi_transfer" if len(subtasks) > 1 else "single_transfer"
     return TaskPlan(
         status="ok",
         task_plan_version=version,
-        subtasks=(subtask,),
-        reason="single_transfer",
+        subtasks=subtasks,
+        reason=reason,
     )
 
 

@@ -254,3 +254,138 @@ def resolve_goal_from_observation(
         explanation=f"Grounded {target_color} cube to live ID {chosen_id} -> region {target_region}.",
         candidates=candidates,
     )
+
+
+_CLAUSE_SPLIT_RE = re.compile(
+    r"(?:\band\s+then\b|\bthen\b|\bafter\s+that\b|(?<!\w)потом(?!\w)|(?<!\w)затем(?!\w)|,|\band\b|(?<!\w)и(?!\w)|;)",
+    flags=re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class MissionResolution:
+    """Ordered 1..2 cube transfer specification grounded deterministically from user instruction."""
+
+    goals: tuple[Goal, ...]
+    mission_predicate: dict[str, Any] | None
+    reason: str | None
+    explanation: str
+    candidates: tuple[str, ...] = ()
+
+
+def build_mission_predicate(goals: tuple[Goal, ...] | list[Goal]) -> dict[str, Any]:
+    """Construct conjunctive OracleBackend verify predicate across all mission transfer goals."""
+    leaves: list[dict[str, Any]] = []
+    for g in goals:
+        target = g.target_object
+        region = g.destination.get("region") if isinstance(g.destination, dict) else None
+        if target and region:
+            leaves.append({"predicate": "in_region", "object": target, "region": region})
+            leaves.append({"predicate": "stable", "object": target})
+    leaves.append({"predicate": "gripper_empty"})
+    return {"all": leaves}
+
+
+def resolve_mission_from_observation(
+    instruction: str,
+    observation: dict[str, Any] | None,
+    *,
+    scenario: str = "tabletop",
+    max_subtasks: int = 2,
+) -> MissionResolution:
+    """Resolve 1..2 ordered distinct-cube transfers from `instruction` against live `observation`."""
+    raw = instruction.strip()
+    if not raw:
+        return MissionResolution(
+            goals=(),
+            mission_predicate=None,
+            reason="ambiguous_goal",
+            explanation="Empty instruction: cannot determine target object or destination.",
+        )
+
+    text = re.sub(r"\s+", " ", raw.lower().replace("’", "'"))
+    for neg in _NEGATION_PATTERNS:
+        if re.search(neg, text):
+            return MissionResolution(
+                goals=(),
+                mission_predicate=None,
+                reason="unsupported_goal",
+                explanation=f"Negated instruction {raw!r} is rejected to prevent unintended motion.",
+            )
+    for pat in _UNSUPPORTED_PATTERNS:
+        if re.search(pat, text):
+            return MissionResolution(
+                goals=(),
+                mission_predicate=None,
+                reason="unsupported_goal",
+                explanation=f"Instruction {raw!r} requests an operation outside cube-to-region transfer.",
+            )
+
+    clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(raw) if c and c.strip()]
+    if len(clauses) > 1:
+        matched_colors_total = {
+            c for c, pats in _COLOR_PATTERNS.items() if any(re.search(p, text) for p in pats)
+        }
+        matched_ids_total = list(dict.fromkeys(re.findall(r"\b[a-z]+_cube_\d+\b", text)))
+        matched_regions_total = {
+            r for r, pats in _REGION_PATTERNS.items() if any(re.search(p, text) for p in pats)
+        }
+        if len(matched_colors_total) > 1 or len(matched_ids_total) > 1 or len(matched_regions_total) > 1:
+            if len(clauses) > max_subtasks:
+                return MissionResolution(
+                    goals=(),
+                    mission_predicate=None,
+                    reason="unsupported_goal",
+                    explanation=f"Only up to {max_subtasks} sequential transfers are supported in v1.1.",
+                )
+            sub_goals: list[Goal] = []
+            seen_targets: set[str] = set()
+            for clause in clauses:
+                res = resolve_goal_from_observation(clause, observation, scenario=scenario)
+                if res.goal is None or not res.goal.target_object:
+                    return MissionResolution(
+                        goals=(),
+                        mission_predicate=None,
+                        reason=res.reason or "ambiguous_goal",
+                        explanation=res.explanation,
+                        candidates=res.candidates,
+                    )
+                if res.goal.target_object in seen_targets:
+                    return MissionResolution(
+                        goals=(),
+                        mission_predicate=None,
+                        reason="unsupported_goal",
+                        explanation=(
+                            f"Target {res.goal.target_object} cannot have multiple conflicting transfers "
+                            "in one mission."
+                        ),
+                    )
+                seen_targets.add(res.goal.target_object)
+                sub_goals.append(res.goal)
+            goals_tuple = tuple(sub_goals)
+            return MissionResolution(
+                goals=goals_tuple,
+                mission_predicate=build_mission_predicate(goals_tuple),
+                reason=None,
+                explanation=f"Grounded {len(goals_tuple)} ordered transfers.",
+                candidates=tuple(g.target_object or "" for g in goals_tuple),
+            )
+
+    single = resolve_goal_from_observation(raw, observation, scenario=scenario)
+    if single.goal is None:
+        return MissionResolution(
+            goals=(),
+            mission_predicate=None,
+            reason=single.reason or "ambiguous_goal",
+            explanation=single.explanation,
+            candidates=single.candidates,
+        )
+    goals_tuple = (single.goal,)
+    return MissionResolution(
+        goals=goals_tuple,
+        mission_predicate=build_mission_predicate(goals_tuple),
+        reason=None,
+        explanation=single.explanation,
+        candidates=single.candidates,
+    )
+

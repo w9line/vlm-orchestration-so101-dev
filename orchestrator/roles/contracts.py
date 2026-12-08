@@ -451,6 +451,7 @@ class RoleRequest:
     frame_camera: Literal["front", "wrist"] | None = None
     format_repair_error: str | None = None
     remaining_timeout_s: float | None = None
+    remaining_role_calls: int | None = None
 
 
 @dataclass(frozen=True)
@@ -463,6 +464,7 @@ class RoleResult:
     latency_ms: float
     usage: dict[str, Any] | None = None
     format_repairs: int = 0
+    attempts_made: int = 1
     raw_valid: bool = True
     frame_attached: bool = False
     frame_camera: str | None = None
@@ -475,6 +477,7 @@ class RoleResult:
             "latency_ms": self.latency_ms,
             "usage": self.usage,
             "format_repairs": self.format_repairs,
+            "attempts_made": self.attempts_made,
             "raw_valid": self.raw_valid,
             "frame_attached": self.frame_attached,
             "frame_camera": self.frame_camera,

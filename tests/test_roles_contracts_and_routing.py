@@ -397,3 +397,162 @@ def test_deterministic_role_decider_preserves_order_and_recovery_policies() -> N
     # WorkflowLimits rejects negative or non-finite values.
     with pytest.raises(ValueError):
         WorkflowLimits(timeout_s=float("nan"))
+
+
+def test_role_route_hides_api_key_and_rejects_cross_host_inheritance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    router_secret = "mtr_router_secret_should_stay_bound_to_routerai"
+    other_secret = "other_provider_key_999"
+    for var in ("MTR_BASE_URL", "MTR_MODEL", "ROUTERAI_BASE_URL", "ROUTERAI_MODEL", "ROUTERAI_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    for r in ALL_ROLES:
+        for suffix in ("BASE_URL", "MODEL", "API_KEY", "AUTH_MODE", "FRAME_MODE", "TIMEOUT_S"):
+            monkeypatch.delenv(f"SO101_ROLE_{r.upper()}_{suffix}", raising=False)
+    monkeypatch.setenv("MTR_API_KEY", router_secret)
+
+    cfg = RoleRoutingConfig.from_env(profile="routerai")
+    route_repr = repr(cfg.for_role("decompose"))
+    assert router_secret not in route_repr
+    assert router_secret not in str(cfg.for_role("decompose"))
+
+    # Changing host without explicit key or auth_mode='none' is rejected.
+    with pytest.raises(ValueError, match="host changed"):
+        cfg.with_override("decompose", base_url="http://127.0.0.1:8080/v1", model="local-qwen")
+
+    monkeypatch.setenv("SO101_ROLE_DECOMPOSE_BASE_URL", "https://api.other-llm.example/v1")
+    with pytest.raises(ValueError, match="host changed"):
+        RoleRoutingConfig.from_env(profile="routerai")
+    monkeypatch.delenv("SO101_ROLE_DECOMPOSE_BASE_URL")
+
+    # Explicit no-key mode drops RouterAI key cleanly.
+    anon_cfg = cfg.with_override(
+        "decompose",
+        base_url="http://127.0.0.1:8080/v1",
+        model="local-qwen",
+        auth_mode="none",
+    )
+    anon_route = anon_cfg.for_role("decompose")
+    assert anon_route.api_key is None
+    assert anon_route.auth_mode == "none"
+
+    # Explicit provider key via JSON api_key_env binds cleanly without leaking RouterAI key.
+    monkeypatch.setenv("CUSTOM_QWEN_KEY", other_secret)
+    cfg_file = tmp_path / "cross_host.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "roles": {
+                    "decompose": {
+                        "base_url": "https://api.other-llm.example/v1",
+                        "model": "qwen-custom",
+                        "api_key_env": "CUSTOM_QWEN_KEY",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    custom = RoleRoutingConfig.from_env(profile="routerai", config_path=cfg_file)
+    assert custom.for_role("decompose").api_key == other_secret
+    assert custom.for_role("tool_plan").api_key == router_secret
+
+
+def test_vlm_role_client_debits_budget_before_http_and_handles_malformed_choices(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MTR_API_KEY", "test-key")
+    cfg = RoleRoutingConfig.from_env(profile="routerai")
+
+    http_calls: list[dict[str, Any]] = []
+    debited: list[str] = []
+
+    def _broken_then_ok(_url: str, payload: dict[str, Any], _headers: dict[str, str], _timeout: float) -> dict[str, Any]:
+        http_calls.append(payload)
+        return {"choices": [None]}  # must NOT raise AttributeError
+
+    client = VLMRoleClient(
+        cfg,
+        transport=_broken_then_ok,
+        max_format_repairs=1,
+        before_request=lambda role, _model: debited.append(role),
+    )
+
+    # With only 1 request left in episode budget, malformed response stops after 1 HTTP call (no hidden repair request).
+    with pytest.raises(RoleValidationError) as exc1:
+        client.decide(
+            "decompose",
+            RoleRequest(
+                role="decompose",
+                payload={"instruction": "Move red cube to left", "scene_state": _sample_scene()},
+                remaining_role_calls=1,
+            ),
+        )
+    assert exc1.value.code == "INVALID_ROLE_OUTPUT"
+    assert len(http_calls) == 1
+    assert len(debited) == 1
+    assert len(client.call_history) == 1
+    assert client.call_history[0]["status"] == "invalid_output"
+
+    # Zero remaining role calls refuses BEFORE transport call.
+    with pytest.raises(RoleValidationError) as exc0:
+        client.decide(
+            "decompose",
+            RoleRequest(
+                role="decompose",
+                payload={"instruction": "Move red cube to left", "scene_state": _sample_scene()},
+                remaining_role_calls=0,
+            ),
+        )
+    assert exc0.value.code == "ROLE_CALL_BUDGET_EXHAUSTED"
+    assert len(http_calls) == 1
+
+    # Also check non-dict message and non-string content cleanly trigger repair rather than AttributeError.
+    malformed_seq = iter(
+        [
+            {"choices": [{"message": None}]},
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "status": "ok",
+                                    "task_plan_version": 1,
+                                    "subtasks": [
+                                        {
+                                            "subtask_id": "s1",
+                                            "instruction": "Move red cube to left",
+                                            "target_object": "red_cube_01",
+                                            "destination": {"kind": "region", "region": "left"},
+                                        }
+                                    ],
+                                    "reason": "single_transfer",
+                                }
+                            )
+                        }
+                    }
+                ]
+            },
+        ]
+    )
+    repair_client = VLMRoleClient(
+        cfg,
+        transport=lambda *_a: next(malformed_seq),
+        max_format_repairs=1,
+        before_request=lambda role, _m: debited.append(role),
+    )
+    res = repair_client.decide(
+        "decompose",
+        RoleRequest(
+            role="decompose",
+            payload={"instruction": "Move red cube to left", "scene_state": _sample_scene()},
+            remaining_role_calls=2,
+        ),
+    )
+    assert isinstance(res.parsed, TaskPlan)
+    assert res.format_repairs == 1
+    assert res.attempts_made == 2
+    assert len(repair_client.call_history) == 2
+    assert [e["status"] for e in repair_client.call_history] == ["invalid_output", "ok"]
+

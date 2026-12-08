@@ -1,20 +1,32 @@
-"""Full bounded agent loop aligned with Miro flowchart:
+"""Full bounded agent loop aligned with Miro flowchart (single-role mode):
 tools + observe -> resolve/verify -> plan -> (select -> validate -> act -> observe -> verify -> analyze/replan) -> report.
 """
 from __future__ import annotations
 
-import json
-import math
-import re
 import time
 import uuid
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
 
+from ._step_executor import (
+    ALLOWED_FAULT_SOURCES as _ALLOWED_FAULT_SOURCES,
+    compact_observation as _compact_observation,
+    evaluate_verify as _evaluate_verify,
+    execute_motion_step,
+    extract_observation as _extract_observation,
+    safe_error_dict as _safe_error_dict,
+    safe_invoke as _safe_invoke,
+    safe_trace_value as _safe_trace_value,
+    sanitize_code as _sanitize_code,
+    sanitize_final_report as _sanitize_final_report,
+    sanitize_plan as _sanitize_plan,
+    validate_motion_candidate,
+    validate_state_preconditions as _validate_state_preconditions,
+    write_trace as _write_trace,
+)
 from .contracts import (
     Decision,
-    ErrorInfo,
     ExecutionPlan,
     FailureAnalysis,
     FrameUnavailableError,
@@ -26,185 +38,13 @@ from .contracts import (
     RunResult,
     StepContext,
     ToolCall,
-    ToolResult,
-    ToolValidationError,
 )
 from .failure_analysis import (
-    analyze_failure,
     build_final_report,
     build_plan,
     extract_goal_target_and_destination,
 )
 from .tool_catalog import ToolCatalog
-
-_SAFE_CODE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
-_ALLOWED_FAULT_SOURCES = frozenset({"injected_adapter_fault", "natural_backend_fault"})
-
-
-_PRIVATE_TRACE_RE = re.compile(r"(?:\bsk-[a-z0-9_-]+|\bdata:image/)", re.IGNORECASE)
-
-
-def _safe_trace_value(value: Any) -> Any:
-    """Remove private-looking strings and non-JSON numbers from projected events."""
-    if isinstance(value, str):
-        return "[redacted]" if _PRIVATE_TRACE_RE.search(value) else value
-    if isinstance(value, float) and not math.isfinite(value):
-        return None
-    if isinstance(value, dict):
-        return {key: _safe_trace_value(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_safe_trace_value(item) for item in value]
-    return value
-
-
-def _sanitize_code(value: Any, default: str = "UNSPECIFIED") -> str:
-    if isinstance(value, str) and _SAFE_CODE_RE.fullmatch(value) and not _PRIVATE_TRACE_RE.search(value):
-        return value
-    return default
-
-
-def _safe_error_dict(error: ErrorInfo | None) -> dict[str, Any] | None:
-    """Serialize ToolResult.error using a strict allowlist (no raw message or arbitrary details)."""
-    if error is None:
-        return None
-    out: dict[str, Any] = {
-        "code": _sanitize_code(error.code, "UNKNOWN_ERROR"),
-        "retryable": bool(error.retryable),
-    }
-    if isinstance(error.details, dict):
-        details_out: dict[str, Any] = {}
-        fs = error.details.get("fault_source")
-        if isinstance(fs, str) and fs in _ALLOWED_FAULT_SOURCES:
-            details_out["fault_source"] = fs
-        if isinstance(error.details.get("synthetic_interface_fault"), bool):
-            details_out["synthetic_interface_fault"] = error.details["synthetic_interface_fault"]
-        if isinstance(error.details.get("attempt"), int) and not isinstance(error.details.get("attempt"), bool):
-            details_out["attempt"] = error.details["attempt"]
-        if details_out:
-            out["details"] = details_out
-    return out
-
-
-def _compact_observation(obs: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Strict allowlist projection of WorldState for JSONL logs (never stores images or secrets)."""
-    if not isinstance(obs, dict):
-        return None
-    objects_summary = []
-    for obj in obs.get("objects", ()):
-        if isinstance(obj, dict):
-            objects_summary.append(
-                {
-                    "id": _sanitize_code(obj.get("id"), "unknown_obj"),
-                    "color": _sanitize_code(obj.get("color"), "unknown") if obj.get("color") is not None else None,
-                    "kind": _sanitize_code(obj.get("kind"), "unknown") if obj.get("kind") is not None else None,
-                    "region": _sanitize_code(obj.get("region"), "unknown") if obj.get("region") is not None else None,
-                    "held": bool(obj.get("held", False)),
-                    "stable": obj.get("stable") if isinstance(obj.get("stable"), bool) else None,
-                }
-            )
-    held_raw = obs.get("held_object_id")
-    return {
-        "sim_time_s": _safe_trace_value(obs.get("sim_time_s")) if isinstance(obs.get("sim_time_s"), (int, float)) else None,
-        "gripper": _sanitize_code(obs.get("gripper"), "missing") if "gripper" in obs else None,
-        "held_object_id": _sanitize_code(held_raw, "unknown_obj") if isinstance(held_raw, str) else None,
-        "objects": objects_summary,
-    }
-
-
-def _extract_observation(result: ToolResult) -> dict[str, Any] | None:
-    if not result.success:
-        return None
-    for state in (result.output, result.state_after):
-        if isinstance(state, dict) and isinstance(state.get("objects"), list):
-            return state
-    return None
-
-
-def _validate_state_preconditions(call: ToolCall, goal: Goal, observation: dict[str, Any]) -> str | None:
-    """Enforce scene-state safety invariants before dispatching a motion tool to the plugin."""
-    if "gripper" not in observation or "held_object_id" not in observation or "objects" not in observation:
-        return "MISSING_OBSERVATION_FIELDS"
-
-    gripper = observation["gripper"]
-    held_id = observation["held_object_id"]
-    objects = observation["objects"]
-    if not isinstance(objects, (list, tuple)):
-        return "INVALID_OBSERVATION_OBJECTS"
-    object_ids = {obj.get("id") for obj in objects if isinstance(obj, dict) and isinstance(obj.get("id"), str)}
-
-    goal_target, goal_destination = extract_goal_target_and_destination(goal)
-    if goal_target is None or goal_destination is None:
-        return "GOAL_UNGROUNDED"
-
-    if call.tool == "pick":
-        # Allow start on open/closed or oracle's initial half-open "unknown" ONLY when held_object_id is explicitly None.
-        if held_id is not None or gripper == "holding":
-            return "GRIPPER_OCCUPIED"
-        if gripper not in {"open", "closed", "unknown"}:
-            return "INVALID_GRIPPER_STATE"
-        target = call.arguments.get("target")
-        if target not in object_ids:
-            return "TARGET_NOT_IN_SCENE"
-        if target != goal_target:
-            return "TARGET_MISMATCH"
-        return None
-
-    if call.tool == "place":
-        if held_id is None or gripper != "holding":
-            return "GRIPPER_EMPTY"
-        if held_id != goal_target:
-            return "HELD_OBJECT_MISMATCH"
-        if call.arguments.get("destination") != goal_destination:
-            return "DESTINATION_MISMATCH"
-        return None
-
-    if call.tool == "release":
-        if held_id is None or gripper != "holding":
-            return "GRIPPER_EMPTY"
-        if held_id == goal_target:
-            return "RELEASE_TARGET_FORBIDDEN"
-        return None
-
-    return None
-
-
-def _evaluate_verify(verify_result: ToolResult, observation: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
-    """Check outer ToolResult.success, inner output.success, status=='satisfied', and confirmed release."""
-    outer_ok = bool(verify_result.success)
-    output = verify_result.output if isinstance(verify_result.output, dict) else {}
-    inner_ok = output.get("success") is True
-    pred_status = _sanitize_code(output.get("status", "unknown"), "unknown")
-
-    has_fields = ("gripper" in observation) and ("held_object_id" in observation)
-    gripper = observation.get("gripper")
-    held_id = observation.get("held_object_id")
-    gripper_released = bool(has_fields and held_id is None and gripper in {"open", "closed"})
-
-    goal_met = outer_ok and inner_ok and pred_status == "satisfied" and gripper_released
-    summary = {
-        "action_id": _sanitize_code(verify_result.action_id, "unknown"),
-        "tool_success": outer_ok,
-        "predicate_success": inner_ok,
-        "status": pred_status,
-        "gripper_released": gripper_released,
-        "goal_satisfied": goal_met,
-        "error": _safe_error_dict(verify_result.error),
-    }
-    return goal_met, summary
-
-
-def _safe_invoke(plugin: RobotPlugin, name: str, arguments: dict[str, Any]) -> tuple[ToolResult | None, str | None]:
-    try:
-        return plugin.invoke_tool(name, arguments), None
-    except Exception as exc:  # noqa: BLE001
-        return None, _sanitize_code(type(exc).__name__, "BACKEND_EXCEPTION")
-
-
-def _write_trace(trace_path: Path, events: list[dict[str, Any]]) -> None:
-    trace_path.parent.mkdir(parents=True, exist_ok=True)
-    with trace_path.open("w", encoding="utf-8", newline="\n") as fh:
-        for event in events:
-            fh.write(json.dumps(event, ensure_ascii=False, allow_nan=False) + "\n")
 
 
 def _plan_matches_observation(plan: ExecutionPlan, observation: dict[str, Any], goal: Goal) -> bool:
@@ -262,11 +102,11 @@ def run(
         return (time.monotonic() - start_monotonic) >= limits.timeout_s
 
     def _emit(event: dict[str, Any]) -> None:
-        event = _safe_trace_value(event)
-        events.append(event)
+        sanitized = _safe_trace_value(event)
+        events.append(sanitized)
         if on_event is not None:
             try:
-                on_event(dict(event))
+                on_event(dict(sanitized))
             except Exception:  # noqa: BLE001
                 pass
 
@@ -292,27 +132,21 @@ def run(
     def _finish(success: bool, reason: str) -> RunResult:
         nonlocal active_plan
         safe_reason = _sanitize_code(reason, "stopped")
-        if active_plan is not None:
-            active_plan = ExecutionPlan(
-                version=active_plan.version,
-                goal_summary=_safe_trace_value(active_plan.goal_summary),
-                steps=tuple(
-                    replace(step, target_object=_safe_trace_value(step.target_object),
-                            destination=_safe_trace_value(step.destination), rationale=_safe_trace_value(step.rationale))
-                    for step in active_plan.steps
-                ),
-                status="completed" if success else "aborted",
-                note=safe_reason,
-            )
-        final_report = build_final_report(
-            success=success,
-            reason=safe_reason,
-            goal=goal,
-            steps_taken=steps_taken_log,
-            recovery_events=recovery_log,
-            last_failure=last_failure_analysis,
+        active_plan = _sanitize_plan(
+            active_plan,
+            status="completed" if success else "aborted",
+            note=safe_reason,
         )
-        final_report = replace(final_report, explanation=_safe_trace_value(final_report.explanation))
+        final_report = _sanitize_final_report(
+            build_final_report(
+                success=success,
+                reason=safe_reason,
+                goal=goal,
+                steps_taken=steps_taken_log,
+                recovery_events=recovery_log,
+                last_failure=last_failure_analysis,
+            )
+        )
         final_event = {
             **_base_event("final", actions_executed),
             "success": success,
@@ -420,13 +254,7 @@ def run(
 
         step_num = actions_executed + 1
         input_obs_seq = obs_seq
-        input_sim_time_s = (
-            float(current_obs["sim_time_s"])
-            if isinstance(current_obs.get("sim_time_s"), (int, float))
-            else None
-        )
 
-        # Replan if a recoverable failure happened or external state drifted away from the current plan.
         if active_plan is not None and (last_failure_analysis is not None or not _plan_matches_observation(active_plan, current_obs, goal)):
             if active_plan.status != "aborted":
                 note = (
@@ -449,6 +277,7 @@ def run(
                 })
 
         repair_code: str | None = None
+        reject_reason = "invalid_arguments"
         decision: Decision | None = None
         validated_call: ToolCall | None = None
         planning_ms = 0.0
@@ -512,6 +341,7 @@ def run(
                 if _deadline_exceeded():
                     return _finish(False, "timeout_exceeded")
                 repair_code = "INVALID_DECISION_FORMAT"
+                reject_reason = "invalid_arguments"
                 decision = None
                 continue
             planning_ms += (time.monotonic() - t0) * 1000.0
@@ -547,41 +377,17 @@ def run(
                 tool_call=call.to_dict(),
                 detail=f"Шаг {step_num}: валидация схемы и инвариантов для {call.tool}",
             )
-            try:
-                catalog.validate_motion_call(call)
-            except ToolValidationError as exc:
-                repair_code = _sanitize_code(exc.code, "INVALID_ARGUMENTS")
+            valid_call, cand_err, cand_reason = validate_motion_candidate(call, goal, current_obs, catalog)
+            if valid_call is None:
+                repair_code = cand_err
+                reject_reason = cand_reason or "invalid_arguments"
                 validated_call = None
                 continue
 
-            precond_err = _validate_state_preconditions(call, goal, current_obs)
-            if precond_err is not None:
-                repair_code = precond_err
-                validated_call = None
-                continue
-
-            validated_call = call
+            validated_call = valid_call
             break
 
         if validated_call is None:
-            if repair_code == "UNKNOWN_OR_DISALLOWED_TOOL":
-                reason = "unknown_tool"
-            elif repair_code in {
-                "GRIPPER_OCCUPIED",
-                "GRIPPER_EMPTY",
-                "TARGET_NOT_IN_SCENE",
-                "TARGET_MISMATCH",
-                "HELD_OBJECT_MISMATCH",
-                "DESTINATION_MISMATCH",
-                "INVALID_GRIPPER_STATE",
-                "MISSING_OBSERVATION_FIELDS",
-                "INVALID_OBSERVATION_OBJECTS",
-                "GOAL_UNGROUNDED",
-                "RELEASE_TARGET_FORBIDDEN",
-            }:
-                reason = "invalid_state_precondition"
-            else:
-                reason = "invalid_arguments"
             rejected_tool = _sanitize_code(decision.tool, "invalid") if (decision and decision.tool) else None
             _emit({
                 **_base_event("step", step_num),
@@ -591,138 +397,45 @@ def run(
                 "execution_ms": 0.0,
                 "status": "rejected",
                 "error": {"code": _sanitize_code(repair_code, "INVALID_DECISION"), "retryable": False},
-                "reason": reason,
+                "reason": reject_reason,
             })
-            return _finish(False, reason)
+            return _finish(False, reject_reason)
 
-        # Re-check deadline immediately before motion dispatch.
-        if _deadline_exceeded():
-            _emit({
-                **_base_event("step", step_num),
-                "input_obs_seq": input_obs_seq,
-                "tool_call": validated_call.to_dict(),
-                "planning_ms": round(planning_ms, 2),
-                "execution_ms": 0.0,
-                "status": "timeout_before_dispatch",
-                "reason": "timeout_exceeded",
-            })
-            return _finish(False, "timeout_exceeded")
-
-        # Check pick-specific budget BEFORE dispatch.
-        if validated_call.tool == "pick" and pick_attempts >= limits.max_pick_attempts:
-            _emit({
-                **_base_event("step", step_num),
-                "input_obs_seq": input_obs_seq,
-                "tool_call": validated_call.to_dict(),
-                "planning_ms": round(planning_ms, 2),
-                "execution_ms": 0.0,
-                "status": "blocked_budget",
-                "reason": "pick_budget_exhausted",
-            })
-            return _finish(False, "pick_budget_exhausted")
-
-        # Execute validated tool call.
-        _phase(
-            "executing",
-            step_num,
-            tool_call=validated_call.to_dict(),
-            obs_seq=input_obs_seq,
-            detail=f"Шаг {step_num}: физическое выполнение {validated_call.tool} в симуляторе",
+        outcome = execute_motion_step(
+            plugin=plugin,
+            catalog=catalog,
+            goal=goal,
+            validated_call=validated_call,
+            current_obs=current_obs,
+            obs_seq=obs_seq,
+            step_num=step_num,
+            remaining_actions=limits.max_actions - actions_executed,
+            remaining_pick_attempts=max(0, limits.max_pick_attempts - pick_attempts),
+            deadline_exceeded=_deadline_exceeded,
+            base_event=_base_event,
+            emit_event=_emit,
+            emit_phase=_phase,
+            planning_ms=planning_ms,
+            plan_version=active_plan.version if active_plan else None,
         )
-        t_exec = time.monotonic()
-        act_res, act_exc = _safe_invoke(plugin, validated_call.tool, validated_call.arguments)
-        exec_ms = (time.monotonic() - t_exec) * 1000.0
 
-        actions_executed += 1
-        if validated_call.tool == "pick":
+        if outcome.action_invoked:
+            actions_executed += 1
+        if outcome.pick_invoked:
             pick_attempts += 1
+        if outcome.step_log_entry:
+            steps_taken_log.append(outcome.step_log_entry)
+        if outcome.recovery_log_entry:
+            recovery_log.append(outcome.recovery_log_entry)
+        current_obs = outcome.current_obs
+        obs_seq = outcome.output_obs_seq
+        if outcome.verify_summary is not None:
+            last_verify_summary = outcome.verify_summary
 
-        safe_status = _sanitize_code(act_res.status, "failed") if act_res else "failed"
-        action_summary = f"{step_num}:{validated_call.tool}"
-        steps_taken_log.append(f"{action_summary}({safe_status})" if act_res else f"{action_summary}->exception")
-
-        # Always refresh world state via fresh observe after every action (even on exception).
-        _phase("post_observe", step_num, tool_call=validated_call.to_dict(), detail=f"Шаг {step_num}: свежее observe() после действия")
-        obs_after, obs_after_exc = _safe_invoke(plugin, "observe", {})
-        fresh_obs = _extract_observation(obs_after) if (obs_after and obs_after_exc is None) else None
-        if fresh_obs is None:
-            _emit({
-                **_base_event("step", step_num),
-                "input_obs_seq": input_obs_seq,
-                "action_id": _sanitize_code(act_res.action_id, "unknown") if act_res else None,
-                "tool_call": validated_call.to_dict(),
-                "status": _sanitize_code(act_res.status, "failed") if act_res else "failed",
-                "error": _safe_error_dict(act_res.error) if act_res else {"code": "BACKEND_EXCEPTION", "retryable": False},
-                "planning_ms": round(planning_ms, 2),
-                "execution_ms": round(exec_ms, 2),
-                "post_observe_error": "BACKEND_UNAVAILABLE",
-            })
-            return _finish(False, "backend_unavailable")
-        current_obs = fresh_obs
-        obs_seq += 1
-        output_obs_seq = obs_seq
-
-        # Independent verify after fresh observe (also after ambiguous action exception).
-        _phase("post_verify", step_num, obs_seq=output_obs_seq, detail=f"Шаг {step_num}: независимая проверка verify() по obs_seq={output_obs_seq}")
-        ver_after, ver_after_exc = _safe_invoke(plugin, "verify", {"predicate": goal.predicate})
-        if ver_after_exc is not None or ver_after is None:
-            _emit({
-                **_base_event("step", step_num),
-                "input_obs_seq": input_obs_seq,
-                "output_obs_seq": output_obs_seq,
-                "action_id": _sanitize_code(act_res.action_id, "unknown") if act_res else None,
-                "tool_call": validated_call.to_dict(),
-                "status": _sanitize_code(act_res.status, "failed") if act_res else "failed",
-                "planning_ms": round(planning_ms, 2),
-                "execution_ms": round(exec_ms, 2),
-                "observation": _compact_observation(current_obs),
-                "post_verify_error": "BACKEND_UNAVAILABLE",
-            })
-            return _finish(False, "backend_unavailable")
-
-        goal_met, last_verify_summary = _evaluate_verify(ver_after, current_obs)
-
-        if act_exc is not None or act_res is None:
-            _emit({
-                **_base_event("step", step_num),
-                "input_obs_seq": input_obs_seq,
-                "input_sim_time_s": input_sim_time_s,
-                "output_obs_seq": output_obs_seq,
-                "plan_version": active_plan.version if active_plan else None,
-                "tool_call": validated_call.to_dict(),
-                "status": "failed",
-                "error": {"code": "BACKEND_EXCEPTION", "retryable": False},
-                "planning_ms": round(planning_ms, 2),
-                "execution_ms": round(exec_ms, 2),
-                "observation": _compact_observation(current_obs),
-                "verify": last_verify_summary,
-            })
-            if not ver_after.success:
-                return _finish(False, "verify_failed")
-            if goal_met:
-                return _finish(True, "goal_satisfied")
-            return _finish(False, "action_execution_error")
-
-        err_dict = _safe_error_dict(act_res.error)
-        failure_diag: FailureAnalysis | None = None
-        if not act_res.success:
-            _phase("analyzing", step_num, tool_call=validated_call.to_dict(), detail=f"Шаг {step_num}: анализ сбоя (FailureAnalyzer)")
-            failure_diag = analyze_failure(
-                act_res.error,
-                validated_call,
-                current_obs,
-                goal=goal,
-                catalog=catalog,
-                remaining_actions=limits.max_actions - actions_executed,
-                remaining_pick_attempts=max(0, limits.max_pick_attempts - pick_attempts),
-            )
-            last_failure_analysis = failure_diag
-            recovery_log.append(
-                f"step{step_num}:{_sanitize_code(failure_diag.error_code, 'ERROR')}->{_sanitize_code(failure_diag.recommended_action, 'replan')}"
-            )
-        else:
+        if outcome.failure_analysis is not None:
+            last_failure_analysis = outcome.failure_analysis
+        elif outcome.plugin_success:
             last_failure_analysis = None
-            # Advance active plan cleanly along the nominal path ("следующий шаг по плану").
             if active_plan is not None and active_plan.steps and active_plan.steps[0].action == validated_call.tool:
                 active_plan = ExecutionPlan(
                     version=active_plan.version,
@@ -732,48 +445,16 @@ def run(
                     note=active_plan.note,
                 )
 
-        step_event = {
-            **_base_event("step", step_num),
-            "input_obs_seq": input_obs_seq,
-            "input_sim_time_s": input_sim_time_s,
-            "output_obs_seq": output_obs_seq,
-            "plan_version": active_plan.version if active_plan else None,
-            "action_id": _sanitize_code(act_res.action_id, "unknown"),
-            "tool_call": validated_call.to_dict(),
-            "status": safe_status,
-            "error": err_dict,
-            "failure_analysis": failure_diag.to_dict() if failure_diag else None,
-            "planning_ms": round(planning_ms, 2),
-            "execution_ms": round(exec_ms, 2),
-            "observation": _compact_observation(current_obs),
-            "verify": last_verify_summary,
-        }
-        _emit(step_event)
-        last_step_summary = {
-            "step": step_num,
-            "action_id": _sanitize_code(act_res.action_id, "unknown"),
-            "tool_call": validated_call.to_dict(),
-            "status": safe_status,
-            "error": err_dict,
-            "failure_analysis": failure_diag.to_dict() if failure_diag else None,
-            "verify_satisfied": goal_met,
-        }
+        if outcome.action_invoked and outcome.verify_summary is not None:
+            last_step_summary = {
+                "step": step_num,
+                "action_id": outcome.action_id or "unknown",
+                "tool_call": validated_call.to_dict(),
+                "status": outcome.status,
+                "error": outcome.error_dict,
+                "failure_analysis": outcome.failure_analysis.to_dict() if outcome.failure_analysis else None,
+                "verify_satisfied": outcome.goal_met,
+            }
 
-        if not ver_after.success:
-            return _finish(False, "verify_failed")
-
-        # Success on the final allowed action still counts as success.
-        if goal_met:
-            return _finish(True, "goal_satisfied")
-
-        # Fatal failure diagnosed by FailureAnalyzer -> stop and explain cleanly.
-        if failure_diag is not None and failure_diag.category == "fatal":
-            if failure_diag.recommended_action == "stop_pick_budget_exhausted" and pick_attempts >= limits.max_pick_attempts:
-                return _finish(False, "pick_budget_exhausted")
-            if failure_diag.recommended_action in {
-                "stop_budget_insufficient",
-                "stop_action_budget_exhausted",
-                "stop_pick_budget_exhausted",
-            }:
-                return _finish(False, "action_budget_exhausted")
-            return _finish(False, "non_retryable_action_error")
+        if outcome.terminal_reason is not None:
+            return _finish(outcome.terminal_success, outcome.terminal_reason)

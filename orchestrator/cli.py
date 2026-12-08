@@ -79,6 +79,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-actions", type=int, default=6, help="Max motion actions per run.")
     parser.add_argument("--max-pick-attempts", type=int, default=2, help="Max pick attempts per run.")
     parser.add_argument("--timeout-s", type=float, default=120.0, help="Overall run timeout in seconds.")
+    parser.add_argument(
+        "--orchestrator-mode",
+        choices=("single", "roles"),
+        default="single",
+        help="Execution loop architecture: existing single planner loop or nested six-role workflow.",
+    )
+    parser.add_argument("--role-config", type=Path, default=None, help="Optional JSON per-role routing overrides.")
     parser.add_argument("--trace-out", type=Path, default=None, help="Optional JSONL trace output path.")
     return parser
 
@@ -135,76 +142,112 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(payload, ensure_ascii=False))
             return 1
 
-        resolution = resolve_goal_from_observation(
-            args.instruction,
-            observation,
-            scenario=args.scenario,
-        )
-        if resolution.goal is None:
-            reason_code = resolution.reason or "ambiguous_goal"
-            payload = {
-                "success": False,
-                "reason": reason_code,
-                "explanation": resolution.explanation,
-                "candidates": list(resolution.candidates),
-                "instruction": args.instruction,
-                "steps_executed": 0,
-                "trace_path": str(args.trace_out) if args.trace_out is not None else None,
-            }
-            if args.trace_out is not None:
-                args.trace_out.parent.mkdir(parents=True, exist_ok=True)
-                trace_event = {
-                    "event_type": "final",
-                    "seed": args.seed,
-                    "scenario": args.scenario,
-                    "backend_sha": backend_sha,
-                    "planner_mode": args.planner,
-                    "fault_source": fault_source,
-                    "step": 0,
-                    "success": False,
-                    "reason": reason_code,
-                    "steps_executed": 0,
-                    "pick_attempts": 0,
-                    "candidates": list(resolution.candidates),
-                }
-                args.trace_out.write_text(
-                    json.dumps(trace_event, ensure_ascii=False) + "\n",
-                    encoding="utf-8",
+        if args.orchestrator_mode == "roles":
+            from .roles import DeterministicRoleDecider, RoleRoutingConfig, VLMRoleClient, WorkflowLimits
+            from .workflow import run_workflow
+
+            if args.planner == "vlm":
+                routing = RoleRoutingConfig.from_env(
+                    profile=args.vlm_profile,
+                    config_path=args.role_config,
+                    timeout_s=args.vlm_timeout_s,
                 )
-            print(json.dumps(payload, ensure_ascii=False))
-            return 2
 
-        if args.planner == "vlm":
-            vlm_cfg = VLMConfig.from_env(
-                profile=args.vlm_profile,
-                base_url=args.vlm_base_url,
-                model=args.vlm_model,
-                frame_mode=args.vlm_frame_mode,
-                timeout_s=args.vlm_timeout_s,
+                def _fetch_role_frame(camera: str) -> dict | None:
+                    res = plugin.invoke_tool("get_frame", {"camera": camera})
+                    return res.output if res.success else None
+
+                decider = VLMRoleClient(routing, frame_provider=_fetch_role_frame)
+            else:
+                decider = DeterministicRoleDecider()
+
+            wf_limits = WorkflowLimits(
+                max_actions=max(args.max_actions, 10) if args.max_actions == 6 else args.max_actions,
+                max_pick_attempts_per_goal=args.max_pick_attempts,
+                timeout_s=args.timeout_s,
             )
-
-            def _fetch_frame(camera: str) -> dict | None:
-                res = plugin.invoke_tool("get_frame", {"camera": camera})
-                return res.output if res.success else None
-
-            planner = VLMPlanner(
-                vlm_cfg,
-                frame_provider=_fetch_frame if args.vlm_frame_mode != "none" else None,
+            result = run_workflow(
+                instruction=args.instruction,
+                decider=decider,
+                plugin=plugin,
+                limits=wf_limits,
+                seed=args.seed,
+                scenario=args.scenario,
+                backend_sha=backend_sha,
+                fault_source=fault_source,
+                trace_path=args.trace_out,
             )
         else:
-            planner = DeterministicPlanner()
+            resolution = resolve_goal_from_observation(
+                args.instruction,
+                observation,
+                scenario=args.scenario,
+            )
+            if resolution.goal is None:
+                reason_code = resolution.reason or "ambiguous_goal"
+                payload = {
+                    "success": False,
+                    "reason": reason_code,
+                    "explanation": resolution.explanation,
+                    "candidates": list(resolution.candidates),
+                    "instruction": args.instruction,
+                    "steps_executed": 0,
+                    "trace_path": str(args.trace_out) if args.trace_out is not None else None,
+                }
+                if args.trace_out is not None:
+                    args.trace_out.parent.mkdir(parents=True, exist_ok=True)
+                    trace_event = {
+                        "event_type": "final",
+                        "seed": args.seed,
+                        "scenario": args.scenario,
+                        "backend_sha": backend_sha,
+                        "planner_mode": args.planner,
+                        "fault_source": fault_source,
+                        "step": 0,
+                        "success": False,
+                        "reason": reason_code,
+                        "steps_executed": 0,
+                        "pick_attempts": 0,
+                        "candidates": list(resolution.candidates),
+                    }
+                    args.trace_out.write_text(
+                        json.dumps(trace_event, ensure_ascii=False) + "\n",
+                        encoding="utf-8",
+                    )
+                print(json.dumps(payload, ensure_ascii=False))
+                return 2
 
-        result = run(
-            goal=resolution.goal,
-            planner=planner,
-            plugin=plugin,
-            limits=limits,
-            seed=args.seed,
-            scenario=args.scenario,
-            backend_sha=backend_sha,
-            fault_source=fault_source,
-            trace_path=args.trace_out,
-        )
+            if args.planner == "vlm":
+                vlm_cfg = VLMConfig.from_env(
+                    profile=args.vlm_profile,
+                    base_url=args.vlm_base_url,
+                    model=args.vlm_model,
+                    frame_mode=args.vlm_frame_mode,
+                    timeout_s=args.vlm_timeout_s,
+                )
+
+                def _fetch_frame(camera: str) -> dict | None:
+                    res = plugin.invoke_tool("get_frame", {"camera": camera})
+                    return res.output if res.success else None
+
+                planner = VLMPlanner(
+                    vlm_cfg,
+                    frame_provider=_fetch_frame if args.vlm_frame_mode != "none" else None,
+                )
+            else:
+                planner = DeterministicPlanner()
+
+            result = run(
+                goal=resolution.goal,
+                planner=planner,
+                plugin=plugin,
+                limits=limits,
+                seed=args.seed,
+                scenario=args.scenario,
+                backend_sha=backend_sha,
+                fault_source=fault_source,
+                trace_path=args.trace_out,
+            )
     finally:
         plugin.close()
 

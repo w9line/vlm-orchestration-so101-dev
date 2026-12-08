@@ -306,7 +306,13 @@ class VLMPlanner:
         choices = response.get("choices")
         if not isinstance(choices, list) or not choices:
             raise ValueError("VLM response missing choices")
-        content = choices[0].get("message", {}).get("content", "")
+        first_choice = choices[0]
+        if not isinstance(first_choice, dict):
+            raise ValueError("VLM response choices[0] must be an object")
+        msg = first_choice.get("message")
+        if not isinstance(msg, dict):
+            raise ValueError("VLM response message must be an object")
+        content = msg.get("content", "")
         if isinstance(content, list):
             content = "".join(
                 part.get("text", "") for part in content if isinstance(part, dict) and part.get("type") == "text"
