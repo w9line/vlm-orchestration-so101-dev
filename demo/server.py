@@ -20,6 +20,7 @@ import uuid
 from orchestrator.contracts import PINNED_ORACLE_BACKEND_SHA, RunLimits
 from orchestrator.goal_resolver import resolve_goal_from_observation
 from orchestrator.loop import run as run_orchestrator_loop
+from orchestrator.open_tool_loop import OpenToolLimits, OpenToolVLMClient, run_open_tool_loop
 from orchestrator.planners.deterministic import DeterministicPlanner
 from orchestrator.planners.vlm import (
     DEFAULT_ROUTERAI_MODEL,
@@ -40,10 +41,10 @@ from orchestrator.workflow import run_workflow
 _INDEX_HTML_PATH = Path(__file__).with_name("index.html")
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 _VALID_CAMERAS = ("front", "wrist")
-_VALID_PLANNER_MODES = ("vlm_roles", "vlm", "deterministic")
+_VALID_PLANNER_MODES = ("vlm_open_tools", "vlm_roles", "vlm", "deterministic")
 _VALID_FAULT_MODES = ("none", "grasp_failed", "object_lost")
 _VALID_FRAME_MODES = ("none", "front", "wrist")
-_VALID_BACKENDS = ("oracle", "mock")
+_VALID_BACKENDS = ("aruco", "oracle", "mock")
 _MAX_BODY_BYTES = 64 * 1024
 _MAX_KEPT_RUNS = 4
 _MAX_FRAMES_PER_RUN = 500
@@ -147,6 +148,12 @@ def _capture_cameras(plugin: Any, *, compress_level: int = 6) -> dict[str, bytes
 
 
 def _build_plugin(backend: str, fault_mode: str, seed: int, scenario: str = "tabletop") -> tuple[Any, str, str | None]:
+    if backend == "aruco":
+        from plugins.aruco_tools import ArucoToolsPluginAdapter
+
+        plugin = ArucoToolsPluginAdapter(seed=seed)
+        return plugin, plugin.backend_sha, None
+
     if backend == "mock":
         from plugins.mock import MockOraclePlugin
 
@@ -246,10 +253,15 @@ class _RealtimeClockHelper:
         inner = getattr(plugin, "_inner", plugin)
         backend_obj = getattr(inner, "_backend", None)
         controller = getattr(backend_obj, "_controller", None)
+        aruco_plugin = getattr(inner, "_plugin", None)
+        aruco_sim = getattr(aruco_plugin, "sim", None)
         self._inner = inner
         self._backend_obj = backend_obj
         self._controller = controller
         self._orig_step = getattr(controller, "step_joint_target", None) if controller is not None else None
+        self._aruco_sim = aruco_sim
+        self._orig_aruco_step = getattr(aruco_sim, "_step", None) if aruco_sim is not None else None
+        self._last_render_tick = 0
 
         if playback_speed > 0 and self._controller is not None and callable(self._orig_step):
             render_every = 3 if playback_speed <= 1.5 else 6  # ~10 FPS real-time video
@@ -287,16 +299,57 @@ class _RealtimeClockHelper:
                     self._wall_anchor = now - self._tick_count * dt_wall_per_tick
 
             self._controller.step_joint_target = _paced_step
+        elif playback_speed > 0 and self._aruco_sim is not None and callable(self._orig_aruco_step):
+            render_every = 8 if playback_speed <= 1.5 else 14
+            sim_fps = float(getattr(self._aruco_sim, "fps", _MUJOCO_CONTROL_HZ) or _MUJOCO_CONTROL_HZ)
+            dt_wall_per_tick = (1.0 / sim_fps) / playback_speed
+
+            def _paced_aruco_step(ctrl: Any, n: int = 1) -> None:
+                if self._wall_anchor is None:
+                    self._wall_anchor = time.perf_counter()
+                self._orig_aruco_step(ctrl, n=n)
+                self._tick_count += max(1, int(n))
+
+                if self._tick_count - self._last_render_tick >= render_every:
+                    self._last_render_tick = self._tick_count
+                    sim_data = getattr(self._aruco_sim, "data", None)
+                    sim_t = round(float(sim_data.time), 2) if sim_data is not None and hasattr(sim_data, "time") else 0.0
+                    captured = _capture_cameras(self._inner, compress_level=1)
+                    fseq = self.state.record_frames(captured)
+                    if fseq is not None:
+                        self.state.append_event(
+                            {
+                                "run_id": self.state.run_id,
+                                "event_type": "live_frame",
+                                "frame_seq": fseq,
+                                "sim_time_s": sim_t,
+                                "step": self.step_num,
+                                "tool": self.tool_name,
+                                "cameras": sorted(captured.keys()),
+                            }
+                        )
+
+                target_wall = self._wall_anchor + self._tick_count * dt_wall_per_tick
+                now = time.perf_counter()
+                if target_wall > now:
+                    time.sleep(target_wall - now)
+                elif now - target_wall > 0.4:
+                    self._wall_anchor = now - self._tick_count * dt_wall_per_tick
+
+            self._aruco_sim._step = _paced_aruco_step
 
     def reset_segment(self, step_num: int, tool_name: str | None) -> None:
         self.step_num = step_num
         self.tool_name = tool_name
         self._tick_count = 0
+        self._last_render_tick = 0
         self._wall_anchor = None
 
     def restore(self) -> None:
         if self._controller is not None and callable(self._orig_step):
             self._controller.step_joint_target = self._orig_step
+        if self._aruco_sim is not None and callable(self._orig_aruco_step):
+            self._aruco_sim._step = self._orig_aruco_step
 
 
 class DemoSessionManager:
@@ -325,6 +378,7 @@ class DemoSessionManager:
                 "busy": self._busy_run_id is not None,
                 "active_run_id": self._busy_run_id,
                 "default_backend": self._default_backend,
+                "available_backends": ["aruco", "oracle"],
                 "backend_sha": PINNED_ORACLE_BACKEND_SHA,
                 "vlm_model": os.getenv("ROUTERAI_MODEL") or os.getenv("MTR_MODEL") or DEFAULT_ROUTERAI_MODEL,
                 "vlm_base_url": os.getenv("ROUTERAI_BASE_URL") or os.getenv("MTR_BASE_URL") or DEFAULT_ROUTERAI_URL,
@@ -375,9 +429,16 @@ class DemoSessionManager:
             raise ValueError("instruction must be a non-empty string")
         instruction = instruction.strip()
 
-        planner_mode = payload.get("planner_mode", "vlm_roles")
+        backend = payload.get("backend", self._default_backend)
+        if backend not in _VALID_BACKENDS:
+            raise ValueError(f"backend must be one of {_VALID_BACKENDS}")
+
+        default_planner = "vlm_open_tools" if backend == "aruco" else "vlm_roles"
+        planner_mode = payload.get("planner_mode") or default_planner
         if planner_mode not in _VALID_PLANNER_MODES:
             raise ValueError(f"planner_mode must be one of {_VALID_PLANNER_MODES}")
+        if backend == "aruco" and planner_mode != "vlm_open_tools":
+            raise ValueError("Для симулятора ArUco Tools используйте режим planner_mode='vlm_open_tools'")
 
         fault_mode = payload.get("fault_mode")
         inject_grasp_failure = bool(payload.get("inject_grasp_failure", False))
@@ -385,18 +446,16 @@ class DemoSessionManager:
             fault_mode = "grasp_failed" if inject_grasp_failure else "none"
         if fault_mode not in _VALID_FAULT_MODES:
             raise ValueError(f"fault_mode must be one of {_VALID_FAULT_MODES}")
+        if backend == "aruco":
+            fault_mode = "none"
 
         seed = payload.get("seed", 0)
         if not isinstance(seed, int) or isinstance(seed, bool) or seed < 0 or seed > 9999:
             raise ValueError("seed must be an integer in [0, 9999]")
 
-        backend = payload.get("backend", self._default_backend)
-        if backend not in _VALID_BACKENDS:
-            raise ValueError(f"backend must be one of {_VALID_BACKENDS}")
-
         frame_mode = payload.get("frame_mode")
         if frame_mode is None:
-            frame_mode = "front" if planner_mode in {"vlm", "vlm_roles"} else "none"
+            frame_mode = "front" if planner_mode in {"vlm", "vlm_roles", "vlm_open_tools"} else "none"
         if frame_mode not in _VALID_FRAME_MODES:
             raise ValueError(f"frame_mode must be one of {_VALID_FRAME_MODES}")
 
@@ -442,7 +501,7 @@ class DemoSessionManager:
             raise ValueError("vlm_model must be a string")
         runtime_model = raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else None
 
-        is_vlm_mode = planner_mode in {"vlm", "vlm_roles"}
+        is_vlm_mode = planner_mode in {"vlm", "vlm_roles", "vlm_open_tools"}
         has_any_key = bool(runtime_api_key or _vlm_key_configured())
         if is_vlm_mode and self._planner_factory is None and not has_any_key:
             raise ValueError("Задайте API-ключ VLM в форме стенда (или через ROUTERAI_API_KEY / .env)")
@@ -578,6 +637,79 @@ class DemoSessionManager:
                             self._beat(speed, 0.70)
                         elif phase_name in {"post_observe", "post_verify"}:
                             self._beat(speed, 0.25)
+
+                if params["planner_mode"] == "vlm_open_tools":
+                    state.append_event(
+                        {
+                            "run_id": state.run_id,
+                            "event_type": "goal_resolved",
+                            "step": 0,
+                            "instruction": params["instruction"],
+                            "planner_mode": params["planner_mode"],
+                            "fault_mode": params["fault_mode"],
+                            "fault_source": fault_source,
+                            "synthetic_fault": params["synthetic_fault"],
+                            "seed": params["seed"],
+                            "backend": params["backend"],
+                            "backend_sha": backend_sha,
+                            "playback_speed": speed,
+                            "goal": None,
+                            "reason": "open_tool_mode",
+                            "explanation": "Открытый режим VLM: модель напрямую выбирает инструменты симулятора без ограничения left/center/right.",
+                            "candidates": [],
+                            "observation": _compact_scene_state(obs_res.output),
+                            "frame_seq": seq0,
+                            "cameras": sorted(initial_frames.keys()),
+                        }
+                    )
+                    if self._planner_factory is not None:
+                        ot_client = self._planner_factory("vlm_open_tools", params["frame_mode"], plugin)
+                    else:
+                        effective_key = runtime_api_key or os.getenv("ROUTERAI_API_KEY") or os.getenv("MTR_API_KEY")
+                        vlm_cfg = VLMConfig(
+                            base_url=params["vlm_base_url"].rstrip("/"),
+                            model=params["vlm_model"],
+                            api_key=effective_key,
+                            auth_mode="bearer" if effective_key else "none",
+                            frame_mode=params["frame_mode"],
+                            timeout_s=min(60.0, params["timeout_s"]),
+                        )
+                        ot_client = OpenToolVLMClient(vlm_cfg)
+
+                    ot_limits = OpenToolLimits(
+                        max_actions=params["max_actions"],
+                        max_pick_attempts=params["max_pick_attempts"],
+                        timeout_s=params["timeout_s"],
+                    )
+
+                    def _on_ot_event(ev: dict[str, Any]) -> None:
+                        ev_copy = dict(ev)
+                        ev_copy["demo_run_id"] = state.run_id
+                        ev_copy["synthetic_fault"] = params["synthetic_fault"]
+                        if ev_copy.get("event_type") in {"step", "final"}:
+                            captured = _capture_cameras(plugin, compress_level=1)
+                            fseq = state.record_frames(captured)
+                            if fseq is not None:
+                                ev_copy["frame_seq"] = fseq
+                                ev_copy["cameras"] = sorted(captured.keys())
+                            elif state.frame_seq >= 0:
+                                ev_copy["frame_seq"] = state.frame_seq
+                        if ev_copy.get("event_type") == "final" and hasattr(ot_client, "call_history"):
+                            ev_copy["vlm_stats"] = _summarize_vlm_calls(ot_client.call_history)
+                        state.append_event(ev_copy)
+
+                    run_open_tool_loop(
+                        instruction=params["instruction"],
+                        client=ot_client,
+                        plugin=plugin,
+                        limits=ot_limits,
+                        seed=params["seed"],
+                        scenario="tabletop",
+                        backend_sha=backend_sha,
+                        on_event=_on_ot_event,
+                        on_phase=_on_phase,
+                    )
+                    return
 
                 if params["planner_mode"] == "vlm_roles":
                     state.append_event(

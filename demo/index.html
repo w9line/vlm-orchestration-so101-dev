@@ -659,14 +659,13 @@
 
         <form id="runForm">
           <label class="field-label" for="instructionInput">Команда манипулятору (RU / EN)</label>
-          <textarea id="instructionInput" rows="2" placeholder="Например: Перенеси красный кубик в левую зону">Move red_cube_01 to left</textarea>
+          <textarea id="instructionInput" rows="2" placeholder="Например: Положи красный кубик в зелёную коробку">Положи красный кубик в зелёную коробку</textarea>
 
-          <div class="presets">
-            <button type="button" class="preset-btn" data-cmd="Move red_cube_01 to left">Красный → Left</button>
-            <button type="button" class="preset-btn" data-cmd="Move yellow_cube_01 to right">Жёлтый → Right</button>
-            <button type="button" class="preset-btn" data-cmd="Move red_cube_01 to left, then yellow_cube_01 to right">Два кубика по порядку</button>
-            <button type="button" class="preset-btn" data-cmd="Возьми синий кубик">Неполная цель</button>
-            <button type="button" class="preset-btn" data-cmd="Не трогай красный кубик">Отказ (отрицание)</button>
+          <div class="presets" id="presetsBox">
+            <button type="button" class="preset-btn" data-cmd="Положи красный кубик в зелёную коробку">Красный → Коробка</button>
+            <button type="button" class="preset-btn" data-cmd="Откалибруй камеру, найди синий кубик и положи его в зелёную коробку">Синий → Коробка</button>
+            <button type="button" class="preset-btn" data-cmd="Откалибруй и возьми жёлтый кубик">Взять жёлтый</button>
+            <button type="button" class="preset-btn" data-cmd="Откалибруй, подними руку выше стола через move_to и открой захват">Движение move_to</button>
           </div>
 
           <div style="margin-bottom:10px;">
@@ -685,20 +684,39 @@
             </div>
           </div>
 
-          <div class="controls-grid">
+          <div class="controls-grid" style="margin-bottom:10px;">
             <div>
-              <label class="field-label" for="plannerSelect">Режим оркестратора (VLM)</label>
-              <select id="plannerSelect">
-                <option value="vlm_roles" selected>VLM · 6 ролей (две петли, реальный API)</option>
-                <option value="vlm">VLM · 1 роль (Single Loop, реальный API)</option>
+              <label class="field-label" for="backendSelect">Симулятор MuJoCo</label>
+              <select id="backendSelect">
+                <option value="aruco" selected>ArUco Tools (новый, открытые инструменты)</option>
+                <option value="oracle">MuJoCo Oracle (базовый v0.3)</option>
               </select>
             </div>
             <div>
-              <label class="field-label" for="faultSelect">Сценарий физики / сбоя</label>
-              <select id="faultSelect">
+              <label class="field-label" for="plannerSelect">Режим оркестратора (VLM)</label>
+              <select id="plannerSelect">
+                <option value="vlm_open_tools" selected>VLM · Открытые инструменты (ArUco)</option>
+                <option value="vlm_roles">VLM · 6 ролей (две петли, Oracle)</option>
+                <option value="vlm">VLM · 1 роль (Single Loop, Oracle)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="controls-grid">
+            <div>
+              <label class="field-label" for="faultSelect">Сценарий физики / сбоя (Oracle)</label>
+              <select id="faultSelect" disabled>
                 <option value="none" selected>Реальный MuJoCo (без синтетики)</option>
                 <option value="grasp_failed">Стресс-тест: GRASP_FAILED (1-й pick)</option>
                 <option value="object_lost">Стресс-тест: OBJECT_LOST (перенос)</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="frameModeSelect">Кадр для VLM</label>
+              <select id="frameModeSelect">
+                <option value="front" selected>front (PNG)</option>
+                <option value="wrist">wrist (PNG)</option>
+                <option value="none">none (без кадра)</option>
               </select>
             </div>
           </div>
@@ -712,16 +730,12 @@
               </select>
             </div>
             <div>
-              <label class="field-label" for="frameModeSelect">Кадр для VLM</label>
-              <select id="frameModeSelect">
-                <option value="front" selected>front (PNG)</option>
-                <option value="wrist">wrist (PNG)</option>
-                <option value="none">none (без кадра)</option>
-              </select>
-            </div>
-            <div>
               <label class="field-label" for="maxPickInput">Попыток pick</label>
               <input id="maxPickInput" type="number" min="1" max="10" value="10" />
+            </div>
+            <div>
+              <label class="field-label" for="maxActionsInput">Макс. шагов</label>
+              <input id="maxActionsInput" type="number" min="4" max="40" value="16" />
             </div>
             <div>
               <label class="field-label" for="seedInput">Seed</label>
@@ -837,6 +851,7 @@
         initial_verify: "initial_verify",
         initial_check: "initial_verify",
         role_tool_plan: "planning",
+        role_open_vlm: "planning",
         plan_created: "planning",
         plan_updated: "planning",
         planning: "planning",
@@ -982,21 +997,23 @@
       function loadPreview() {
         if (currentBusy) return;
         const seed = Number($("seedInput").value || 0);
+        const backend = $("backendSelect").value || "aruco";
         const stamp = Date.now();
+        const backendLabel = backend === "aruco" ? "ArUco Tools" : "MuJoCo Oracle";
 
         showFrameImages(
-          `/api/preview?seed=${seed}&backend=oracle&camera=front&t=${stamp}`,
-          `/api/preview?seed=${seed}&backend=oracle&camera=wrist&t=${stamp}`,
-          `preview seed=${seed}`
+          `/api/preview?seed=${seed}&backend=${encodeURIComponent(backend)}&camera=front&t=${stamp}`,
+          `/api/preview?seed=${seed}&backend=${encodeURIComponent(backend)}&camera=wrist&t=${stamp}`,
+          `preview ${backend} seed=${seed}`
         );
-        $("frameModeBadge").textContent = "Preview · MuJoCo";
+        $("frameModeBadge").textContent = `Preview · ${backendLabel}`;
 
-        fetch(`/api/preview_state?seed=${seed}&backend=oracle`)
+        fetch(`/api/preview_state?seed=${seed}&backend=${encodeURIComponent(backend)}`)
           .then((r) => (r.ok ? r.json() : null))
           .then((data) => {
             if (data && data.observation) {
               renderObservation(data.observation, "preview");
-              $("sceneRunTag").textContent = `preview seed=${seed}`;
+              $("sceneRunTag").textContent = `preview ${backend} seed=${seed}`;
             }
           })
           .catch(() => {});
@@ -1089,6 +1106,10 @@
             cls = "ok";
             title = `Цель привязана: ${ev.goal.target_object} → ${JSON.stringify(ev.goal.destination)}`;
             details = `Режим: ${esc(ev.planner_mode)} · скорость: ${ev.playback_speed}× · seed=${ev.seed}`;
+          } else if (ev.reason === "open_tool_mode") {
+            cls = "ok";
+            title = `Открытый режим VLM (${esc(ev.backend || "aruco")})`;
+            details = `seed=${ev.seed} · скорость: ${ev.playback_speed}× · VLM сам вызывает инструменты робота`;
           } else if (ev.reason === "role_decompose_pending") {
             cls = "info";
             title = `Запуск 6-ролевой VLM на MuJoCo`;
@@ -1117,6 +1138,12 @@
           details = `попыток=${ev.attempts_made ?? 1}${repPart}${framePart} · ${ev.latency_ms ?? 0}ms${costPart}`;
           if (ev.error_detail) {
             diagHtml = `<div class="ev-diag"><strong>Причина сбоя API/сети:</strong> ${esc(ev.error_detail)}</div>`;
+          } else if (ev.role === "open_vlm" && ev.output && typeof ev.output === "object") {
+            const out = ev.output;
+            const summaryLine = out.tool
+              ? `<code>${esc(out.tool)}(${esc(JSON.stringify(out.arguments || {}))})</code>` + (out.rationale ? ` — ${esc(out.rationale)}` : "")
+              : `<code>finish(success=${esc(String(out.success))}, reason=${esc(out.reason)})</code>` + (out.summary ? ` — ${esc(out.summary)}` : "");
+            diagHtml = `<div class="ev-diag">${summaryLine}</div>`;
           } else if (Array.isArray(ev.attempt_diagnostics) && ev.attempt_diagnostics.some((d) => d.status !== "ok")) {
             const bad = ev.attempt_diagnostics.filter((d) => d.status !== "ok")
               .map((d) => `#${d.attempt}: ${d.error_code} [${d.schema_field || "-"}] finish=${d.finish_reason}`)
@@ -1124,12 +1151,17 @@
             diagHtml = `<div class="ev-diag"><strong>Диагностика формата:</strong> ${esc(bad)}</div>`;
           }
         } else if (et === "tool_catalog") {
-          const cat = ev.catalog || {};
-          const motion = (cat.motion || []).join(", ");
-          const obsTools = (cat.observation || []).join(", ");
-          const verTools = (cat.verification || []).join(", ");
-          title = `Каталог инструментов (list_tools)`;
-          details = `motion: [${esc(motion)}] · observe: [${esc(obsTools)}] · verify: [${esc(verTools)}]`;
+          if (Array.isArray(ev.tools)) {
+            title = `Каталог инструментов (${ev.tools.length})`;
+            details = esc(ev.tools.join(", "));
+          } else {
+            const cat = ev.catalog || {};
+            const motion = (cat.motion || []).join(", ");
+            const obsTools = (cat.observation || []).join(", ");
+            const verTools = (cat.verification || []).join(", ");
+            title = `Каталог инструментов (list_tools)`;
+            details = `motion: [${esc(motion)}] · observe: [${esc(obsTools)}] · verify: [${esc(verTools)}]`;
+          }
         } else if (et === "initial_check") {
           cls = ev.verify?.goal_satisfied ? "ok" : "info";
           title = `Начальная проверка (verify): ${ev.verify?.status || "unknown"}`;
@@ -1217,7 +1249,15 @@
         appendTimelineEvent(ev);
 
         if (et === "goal_resolved") {
-          updatePipelineStage("goal_resolved", ev.goal ? `Цель привязана: ${ev.goal.target_object}` : (ev.reason === "role_decompose_pending" ? "Запуск роли 1 (decompose)…" : `Отказ: ${ev.reason}`), !ev.goal && ev.reason !== "role_decompose_pending");
+          const okStart = Boolean(ev.goal) || ev.reason === "role_decompose_pending" || ev.reason === "open_tool_mode";
+          const label = ev.goal
+            ? `Цель привязана: ${ev.goal.target_object}`
+            : ev.reason === "open_tool_mode"
+            ? "Открытый режим VLM (ArUco Tools)"
+            : ev.reason === "role_decompose_pending"
+            ? "Запуск роли 1 (decompose)…"
+            : `Отказ: ${ev.reason}`;
+          updatePipelineStage("goal_resolved", label, !okStart);
         } else if (et === "task_plan_accepted") {
           updatePipelineStage("task_plan_accepted", `Подзадачи утверждены (v${ev.task_plan_version})`);
         } else if (et === "tool_catalog") {
@@ -1284,12 +1324,74 @@
         }
       }
 
+      const backendPresets = {
+        aruco: [
+          { label: "Красный → Коробка", cmd: "Положи красный кубик в зелёную коробку" },
+          { label: "Синий → Коробка", cmd: "Откалибруй камеру, найди синий кубик и положи его в зелёную коробку" },
+          { label: "Взять жёлтый", cmd: "Откалибруй и возьми жёлтый кубик" },
+          { label: "Движение move_to", cmd: "Откалибруй, подними руку выше стола через move_to и открой захват" },
+        ],
+        oracle: [
+          { label: "Красный → Left", cmd: "Move red_cube_01 to left" },
+          { label: "Жёлтый → Right", cmd: "Move yellow_cube_01 to right" },
+          { label: "Два кубика по порядку", cmd: "Move red_cube_01 to left, then yellow_cube_01 to right" },
+          { label: "Неполная цель", cmd: "Возьми синий кубик" },
+          { label: "Отказ (отрицание)", cmd: "Не трогай красный кубик" },
+        ],
+      };
+
+      function syncBackendUi(forceInstruction = false) {
+        const backend = $("backendSelect").value || "aruco";
+        const isAruco = backend === "aruco";
+        const plannerSel = $("plannerSelect");
+        const faultSel = $("faultSelect");
+
+        Array.from(plannerSel.options).forEach((opt) => {
+          if (isAruco) {
+            opt.disabled = opt.value !== "vlm_open_tools";
+          } else {
+            opt.disabled = false;
+          }
+        });
+        if (isAruco) {
+          plannerSel.value = "vlm_open_tools";
+          faultSel.value = "none";
+          faultSel.disabled = true;
+          $("syntheticBanner").classList.remove("visible");
+        } else {
+          if (plannerSel.value === "vlm_open_tools") {
+            plannerSel.value = "vlm_roles";
+          }
+          faultSel.disabled = false;
+        }
+
+        const presets = backendPresets[backend] || backendPresets.aruco;
+        const box = $("presetsBox");
+        box.innerHTML = presets
+          .map((p) => `<button type="button" class="preset-btn" data-cmd="${esc(p.cmd)}">${esc(p.label)}</button>`)
+          .join("");
+        box.querySelectorAll(".preset-btn").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            $("instructionInput").value = btn.dataset.cmd || "";
+            $("instructionInput").dataset.edited = "1";
+          });
+        });
+
+        if (forceInstruction || !$("instructionInput").dataset.edited) {
+          $("instructionInput").value = presets[0].cmd;
+        }
+      }
+
       async function refreshHealth() {
         try {
           const resp = await fetch("/api/health");
           if (!resp.ok) return;
           const h = await resp.json();
           $("backendShaPill").textContent = `sha: ${String(h.backend_sha || "unknown").slice(0, 7)}`;
+          if (h.default_backend && !$("backendSelect").dataset.edited && (h.default_backend === "aruco" || h.default_backend === "oracle")) {
+            $("backendSelect").value = h.default_backend;
+            syncBackendUi(false);
+          }
           if (h.vlm_model && !$("vlmModelInput").dataset.edited) {
             $("vlmModelInput").value = h.vlm_model;
           }
@@ -1303,20 +1405,21 @@
       }
 
       $("apiKeyInput").addEventListener("input", updateKeyPill);
+      $("instructionInput").addEventListener("input", () => { $("instructionInput").dataset.edited = "1"; });
       $("vlmModelInput").addEventListener("input", () => { $("vlmModelInput").dataset.edited = "1"; });
       $("vlmBaseUrlInput").addEventListener("input", () => { $("vlmBaseUrlInput").dataset.edited = "1"; });
+      $("backendSelect").addEventListener("change", () => {
+        $("backendSelect").dataset.edited = "1";
+        syncBackendUi(false);
+        loadPreview();
+      });
 
       $("faultSelect").addEventListener("change", () => {
         $("syntheticBanner").classList.toggle("visible", $("faultSelect").value !== "none");
       });
 
       $("seedInput").addEventListener("change", loadPreview);
-
-      document.querySelectorAll(".preset-btn").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          $("instructionInput").value = btn.dataset.cmd || "";
-        });
-      });
+      syncBackendUi(false);
 
       $("runForm").addEventListener("submit", async (e) => {
         e.preventDefault();
@@ -1346,8 +1449,9 @@
           fault_mode: $("faultSelect").value,
           playback_speed: Number($("speedSelect").value),
           frame_mode: $("frameModeSelect").value,
-          backend: "oracle",
+          backend: $("backendSelect").value || "aruco",
           max_pick_attempts: Number($("maxPickInput").value || 10),
+          max_actions: Number($("maxActionsInput").value || 16),
           seed: Number($("seedInput").value || 0),
           vlm_model: $("vlmModelInput").value.trim() || undefined,
           vlm_base_url: $("vlmBaseUrlInput").value.trim() || undefined,

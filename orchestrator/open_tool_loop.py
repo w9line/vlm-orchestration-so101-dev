@@ -1,0 +1,521 @@
+"""Open-tool VLM agent loop for arbitrary RobotPlugin capabilities (e.g. `so101_ArUco-tools`)."""
+from __future__ import annotations
+
+import json
+import time
+import urllib.error
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+from ._step_executor import safe_trace_value, sanitize_code, write_trace
+from .contracts import (
+    FinalReport,
+    PlannerTransportError,
+    RobotPlugin,
+    RunResult,
+    ToolCall,
+    ToolSpec,
+    ToolValidationError,
+    validate_tool_call,
+)
+from .planners.vlm import (
+    TransportFn,
+    VLMConfig,
+    _default_http_post,
+    _extract_json_object,
+    describe_transport_error,
+    encode_rgb8_base64_to_png_data_url,
+)
+
+OPEN_TOOL_SYSTEM_PROMPT = (
+    "You are an autonomous VLM controller for the SO-101 tabletop robotic arm.\n"
+    "You have direct access to the robot's declared tool catalog (`allowed_tools`).\n"
+    "Return EXACTLY ONE JSON object per turn with NO extra text:\n"
+    '1) {"type":"tool_call","tool":"<name>","arguments":{...},"rationale":"<short reason>"}\n'
+    '2) {"type":"finish","success":true|false,"reason":"<snake_case>","summary":"<short explanation>"}\n'
+    "Rules:\n"
+    "- Use ONLY tools from `allowed_tools` and match each tool's JSON Schema strictly (types, enums, min/max bounds, no extra keys).\n"
+    "- If `scene_state.calibrated` is false and `calibrate` is in `allowed_tools`, call `calibrate` first before any motion.\n"
+    "- Inspect `scene_state`, `recent_steps`, and any attached camera image before deciding.\n"
+    "- If a tool fails with a retryable or physical error (e.g. GRASP_FAILED), re-observe or adjust strategy (`pick`, `move_to`, `move_small`, `grip`, `set_gripper`, `release`) within remaining budgets.\n"
+    "- Return `finish` with `success: true` ONLY when the user's instruction is genuinely achieved according to observations/verification; otherwise return `finish` with `success: false` if infeasible."
+)
+
+
+@dataclass(frozen=True)
+class OpenToolLimits:
+    """Bounded execution limits for open-tool VLM runs."""
+
+    max_actions: int = 16
+    max_pick_attempts: int = 10
+    max_format_repairs: int = 1
+    timeout_s: float = 240.0
+
+
+def _parse_open_decision(raw: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    if not isinstance(raw, dict):
+        raise ValueError("Decision must be a JSON object")
+    dtype = raw.get("type")
+    if dtype == "tool_call":
+        tool = raw.get("tool")
+        arguments = raw.get("arguments")
+        rationale = str(raw.get("rationale") or "").strip()[:200]
+        if not isinstance(tool, str) or not tool.strip():
+            raise ValueError("tool_call.tool must be a nonempty string")
+        if not isinstance(arguments, dict):
+            raise ValueError("tool_call.arguments must be a JSON object")
+        return "tool_call", {"tool": tool.strip(), "arguments": dict(arguments), "rationale": rationale}
+    if dtype == "finish":
+        success = raw.get("success")
+        if not isinstance(success, bool):
+            raise ValueError("finish.success must be a boolean")
+        reason = sanitize_code(str(raw.get("reason") or ("goal_satisfied" if success else "stopped")), "stopped")
+        summary = str(raw.get("summary") or "").strip()[:240]
+        return "finish", {"success": success, "reason": reason, "summary": summary}
+    raise ValueError("Decision.type must be 'tool_call' or 'finish'")
+
+
+class OpenToolVLMClient:
+    """Stateless single-turn OpenAI-compatible VLM client for open-tool selection."""
+
+    def __init__(self, config: VLMConfig, *, transport: TransportFn | None = None) -> None:
+        self.config = config
+        self._transport = transport or _default_http_post
+        self.call_history: list[dict[str, Any]] = []
+
+    def _headers(self) -> dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        if self.config.auth_mode == "bearer" and self.config.api_key:
+            headers["Authorization"] = f"Bearer {self.config.api_key}"
+        return headers
+
+    def decide(
+        self,
+        *,
+        payload: dict[str, Any],
+        frame_data_url: str | None,
+        remaining_timeout_s: float,
+        max_format_repairs: int = 1,
+    ) -> tuple[str, dict[str, Any], dict[str, Any]]:
+        url = f"{self.config.base_url.rstrip('/')}/chat/completions"
+        allowed_attempts = 1 + max(0, int(max_format_repairs))
+        repair_err: str | None = None
+        total_latency_ms = 0.0
+        merged_usage: dict[str, Any] | None = None
+        last_exc: Exception | None = None
+        start_mono = time.monotonic()
+
+        for attempt in range(allowed_attempts):
+            rem = remaining_timeout_s - (time.monotonic() - start_mono)
+            if rem <= 0:
+                raise PlannerTransportError("timeout_exceeded", "episode deadline exceeded before VLM call")
+            req_timeout = max(0.001, min(self.config.timeout_s, rem))
+
+            user_obj = dict(payload)
+            if repair_err:
+                user_obj["format_repair_error"] = repair_err
+            text_block = json.dumps(user_obj, ensure_ascii=False)
+            if frame_data_url is not None:
+                user_content: Any = [
+                    {"type": "text", "text": text_block},
+                    {"type": "image_url", "image_url": {"url": frame_data_url}},
+                ]
+            else:
+                user_content = text_block
+
+            body = {
+                "model": self.config.model,
+                "messages": [
+                    {"role": "system", "content": OPEN_TOOL_SYSTEM_PROMPT},
+                    {"role": "user", "content": user_content},
+                ],
+                "temperature": self.config.temperature,
+                "max_tokens": max(320, self.config.max_tokens),
+            }
+
+            entry: dict[str, Any] = {
+                "role": "open_vlm",
+                "model": self.config.model,
+                "attempt": attempt + 1,
+                "is_repair": attempt > 0,
+                "frame_attached": frame_data_url is not None,
+                "status": "pending",
+                "latency_ms": 0.0,
+                "usage": None,
+            }
+            self.call_history.append(entry)
+
+            t0 = time.monotonic()
+            try:
+                response = self._transport(url, body, self._headers(), req_timeout)
+            except (urllib.error.URLError, TimeoutError, OSError, PlannerTransportError) as exc:
+                entry["latency_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
+                entry["status"] = "transport_error"
+                if isinstance(exc, PlannerTransportError):
+                    entry["error_detail"] = str(exc)
+                    raise
+                detail = describe_transport_error(exc)
+                entry["error_detail"] = detail
+                raise PlannerTransportError("vlm_transport_error", detail) from exc
+
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            total_latency_ms += elapsed_ms
+            entry["latency_ms"] = round(elapsed_ms, 2)
+
+            if not isinstance(response, dict):
+                entry["status"] = "invalid_transport_response"
+                raise PlannerTransportError("vlm_transport_error", "non-object transport response")
+
+            usage = response.get("usage") if isinstance(response.get("usage"), dict) else None
+            entry["usage"] = dict(usage) if usage is not None else None
+            if usage is not None:
+                if merged_usage is None:
+                    merged_usage = dict(usage)
+                else:
+                    for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                        if isinstance(usage.get(k), int):
+                            merged_usage[k] = int(merged_usage.get(k, 0)) + int(usage[k])
+                    if isinstance(usage.get("cost"), (int, float)):
+                        merged_usage["cost"] = float(merged_usage.get("cost", 0.0)) + float(usage["cost"])
+
+            try:
+                choices = response.get("choices")
+                if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                    raise ValueError("VLM response missing choices[0]")
+                msg = choices[0].get("message")
+                if not isinstance(msg, dict):
+                    raise ValueError("VLM response missing choice.message")
+                content = msg.get("content", "")
+                if isinstance(content, list):
+                    content = "".join(
+                        p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"
+                    )
+                if not isinstance(content, str) or not content.strip():
+                    raise ValueError("VLM response content is empty")
+                parsed_obj = _extract_json_object(content)
+                kind, data = _parse_open_decision(parsed_obj)
+            except (ValueError, json.JSONDecodeError) as exc:
+                last_exc = exc
+                entry["status"] = "invalid_output"
+                if attempt + 1 < allowed_attempts:
+                    repair_err = str(exc)
+                    continue
+                raise ValueError(str(exc)) from exc
+
+            entry["status"] = "ok"
+            meta = {
+                "model": self.config.model,
+                "attempts_made": attempt + 1,
+                "format_repairs": attempt,
+                "latency_ms": round(total_latency_ms, 2),
+                "usage": merged_usage,
+                "frame_attached": frame_data_url is not None,
+            }
+            return kind, data, meta
+
+        raise ValueError(str(last_exc or "invalid_vlm_output"))
+
+
+def run_open_tool_loop(
+    instruction: str,
+    client: OpenToolVLMClient,
+    plugin: RobotPlugin,
+    *,
+    limits: OpenToolLimits | None = None,
+    seed: int = 0,
+    scenario: str = "tabletop",
+    backend_sha: str = "unknown",
+    trace_path: str | Path | None = None,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
+    on_phase: Callable[[dict[str, Any]], None] | None = None,
+) -> RunResult:
+    """Run an open-tool VLM loop over any RobotPlugin without restricting goals to left/center/right."""
+    limits = limits or OpenToolLimits()
+    run_id = uuid.uuid4().hex[:12]
+    start_mono = time.monotonic()
+    events: list[dict[str, Any]] = []
+    steps_taken: list[str] = []
+    recent_steps: list[dict[str, Any]] = []
+    actions_executed = 0
+    pick_attempts = 0
+    obs_seq = 0
+    current_obs: dict[str, Any] | None = None
+
+    def _emit(ev: dict[str, Any]) -> None:
+        safe_ev = safe_trace_value(ev)
+        events.append(safe_ev)
+        if on_event is not None:
+            try:
+                on_event(dict(safe_ev))
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _phase(name: str, step: int = 0, detail: str = "", **extra: Any) -> None:
+        if on_phase is not None:
+            try:
+                on_phase(
+                    safe_trace_value(
+                        {"run_id": run_id, "event_type": "phase", "phase": name, "step": step, "detail": detail, **extra}
+                    )
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _finish(success: bool, reason: str, summary: str = "") -> RunResult:
+        safe_reason = sanitize_code(reason, "stopped")
+        headline = summary or (
+            f"Задача выполнена ({safe_reason})." if success else f"Остановлено ({safe_reason})."
+        )
+        explanation = summary or f"Stopped with reason={safe_reason} after {actions_executed} action(s)."
+        report = FinalReport(
+            status="completed" if success else "failed",
+            headline=headline,
+            explanation=explanation,
+            steps_taken=tuple(steps_taken),
+            recovery_events=(),
+            final_reason=safe_reason,
+        )
+        final_ev = {
+            "run_id": run_id,
+            "event_type": "final",
+            "seed": seed,
+            "scenario": scenario,
+            "backend_sha": backend_sha,
+            "planner_mode": "vlm_open_tools",
+            "step": actions_executed,
+            "success": success,
+            "reason": safe_reason,
+            "steps_executed": actions_executed,
+            "pick_attempts": pick_attempts,
+            "obs_seq": obs_seq,
+            "observation": current_obs,
+            "verify": {
+                "status": "satisfied" if success else "unsatisfied",
+                "goal_satisfied": success,
+            },
+            "final_report": report.to_dict(),
+            "elapsed_ms": round((time.monotonic() - start_mono) * 1000.0, 2),
+        }
+        _emit(final_ev)
+        if trace_path is not None:
+            write_trace(Path(trace_path), events)
+        return RunResult(
+            run_id=run_id,
+            success=success,
+            reason=safe_reason,
+            seed=seed,
+            scenario=scenario,
+            backend_sha=backend_sha,
+            planner_mode="vlm_open_tools",
+            steps_executed=actions_executed,
+            pick_attempts=pick_attempts,
+            final_verify=final_ev["verify"],
+            final_observation=current_obs,
+            trace_path=str(trace_path) if trace_path else None,
+            events=tuple(events),
+            final_report=report,
+        )
+
+    _phase("tool_catalog", 0, "Чтение каталога инструментов плагина")
+    all_specs: list[ToolSpec] = plugin.list_tools()
+    allowed_map: dict[str, ToolSpec] = {s.name: s for s in all_specs if s.name != "get_frame"}
+    _emit(
+        {
+            "run_id": run_id,
+            "event_type": "tool_catalog",
+            "step": 0,
+            "catalog": {"motion": sorted(allowed_map.keys()), "observation": ["observe", "get_frame"], "verification": []},
+        }
+    )
+
+    def _refresh_obs() -> dict[str, Any] | None:
+        nonlocal current_obs, obs_seq
+        res = plugin.invoke_tool("observe", {})
+        if res.success and isinstance(res.output, dict):
+            current_obs = res.output
+            obs_seq += 1
+            return current_obs
+        return None
+
+    def _fetch_frame_url() -> str | None:
+        cam = client.config.frame_mode
+        if cam == "none":
+            return None
+        res = plugin.invoke_tool("get_frame", {"camera": cam})
+        if res.success and isinstance(res.output, dict) and res.output.get("encoding") == "rgb8/base64":
+            return encode_rgb8_base64_to_png_data_url(
+                rgb_b64=res.output["data_base64"],
+                width=int(res.output["width"]),
+                height=int(res.output["height"]),
+            )
+        return None
+
+    _phase("observing", 0, "Начальное наблюдение (ArUco RGB)")
+    if _refresh_obs() is None:
+        return _finish(False, "backend_unavailable", "Начальное наблюдение завершилось ошибкой.")
+
+    while True:
+        remaining_s = limits.timeout_s - (time.monotonic() - start_mono)
+        if remaining_s <= 0:
+            return _finish(False, "timeout_exceeded")
+        if actions_executed >= limits.max_actions:
+            return _finish(False, "action_budget_exhausted", f"Исчерпан лимит шагов ({limits.max_actions}).")
+
+        _phase("planning", actions_executed + 1, "Выбор следующего инструмента VLM")
+        frame_url = _fetch_frame_url()
+        payload = {
+            "instruction": instruction,
+            "obs_seq": obs_seq,
+            "scene_state": current_obs,
+            "recent_steps": recent_steps[-6:],
+            "budgets": {
+                "remaining_actions": limits.max_actions - actions_executed,
+                "remaining_pick_attempts": max(0, limits.max_pick_attempts - pick_attempts),
+            },
+            "allowed_tools": [spec.to_dict() for spec in allowed_map.values()],
+        }
+        try:
+            kind, decision, meta = client.decide(
+                payload=payload,
+                frame_data_url=frame_url,
+                remaining_timeout_s=remaining_s,
+                max_format_repairs=limits.max_format_repairs,
+            )
+        except PlannerTransportError as exc:
+            reason_code = "timeout_exceeded" if exc.code == "timeout_exceeded" else "vlm_transport_error"
+            detail = str(exc).strip()[:200]
+            _emit(
+                {
+                    "run_id": run_id,
+                    "event_type": "role_decision",
+                    "step": actions_executed,
+                    "role": "open_vlm",
+                    "status": "failed",
+                    "reason": reason_code,
+                    "model": client.config.model,
+                    "error_code": exc.code,
+                    "error_detail": detail,
+                    "attempts_made": 1,
+                    "format_repairs": 0,
+                    "output": None,
+                }
+            )
+            return _finish(False, reason_code, f"Сбой API/сети: {detail}")
+        except Exception as exc:  # noqa: BLE001
+            _emit(
+                {
+                    "run_id": run_id,
+                    "event_type": "role_decision",
+                    "step": actions_executed,
+                    "role": "open_vlm",
+                    "status": "failed",
+                    "reason": "invalid_role_output",
+                    "model": client.config.model,
+                    "error_code": "invalid_vlm_output",
+                    "error_detail": str(exc)[:180],
+                    "attempts_made": 1,
+                    "format_repairs": 0,
+                    "output": None,
+                }
+            )
+            return _finish(False, "invalid_role_output", f"Невалидный ответ VLM: {str(exc)[:160]}")
+
+        _emit(
+            {
+                "run_id": run_id,
+                "event_type": "role_decision",
+                "step": actions_executed,
+                "role": "open_vlm",
+                "model": meta["model"],
+                "latency_ms": meta["latency_ms"],
+                "attempts_made": meta["attempts_made"],
+                "format_repairs": meta["format_repairs"],
+                "frame_attached": meta["frame_attached"],
+                "frame_camera": client.config.frame_mode if meta["frame_attached"] else None,
+                "usage": meta["usage"],
+                "output": {"type": kind, **decision},
+            }
+        )
+
+        if kind == "finish":
+            return _finish(bool(decision["success"]), str(decision["reason"]), str(decision.get("summary") or ""))
+
+        tool_name = str(decision["tool"])
+        tool_args = dict(decision["arguments"])
+        if tool_name in {"pick", "grip"} and pick_attempts >= limits.max_pick_attempts:
+            return _finish(False, "pick_budget_exhausted", f"Исчерпан лимит попыток захвата ({limits.max_pick_attempts}).")
+
+        _phase("validating", actions_executed + 1, f"Проверка схемы {tool_name}")
+        try:
+            validate_tool_call(ToolCall(tool=tool_name, arguments=tool_args), allowed_map)
+        except ToolValidationError as exc:
+            recent_steps.append(
+                {
+                    "step": actions_executed + 1,
+                    "tool": tool_name,
+                    "arguments": tool_args,
+                    "success": False,
+                    "error": f"{exc.code}: {exc}",
+                }
+            )
+            _emit(
+                {
+                    "run_id": run_id,
+                    "event_type": "step",
+                    "step": actions_executed + 1,
+                    "tool_call": {"tool": tool_name, "arguments": tool_args},
+                    "status": "rejected",
+                    "error": {"code": exc.code, "message": str(exc), "retryable": False},
+                    "input_obs_seq": obs_seq,
+                    "output_obs_seq": obs_seq,
+                }
+            )
+            actions_executed += 1
+            continue
+
+        step_num = actions_executed + 1
+        in_obs_seq = obs_seq
+        _phase("executing", step_num, f"Выполнение {tool_name} в MuJoCo", tool_call={"tool": tool_name, "arguments": tool_args})
+        t_exec = time.monotonic()
+        res = plugin.invoke_tool(tool_name, tool_args)
+        exec_ms = round((time.monotonic() - t_exec) * 1000.0, 2)
+
+        actions_executed += 1
+        if tool_name in {"pick", "grip"}:
+            pick_attempts += 1
+        steps_taken.append(f"{step_num}:{tool_name}({res.status})")
+
+        _phase("post_observe", step_num, "Обновление наблюдения после шага")
+        _refresh_obs()
+
+        err_dict = res.error.to_dict() if res.error is not None else None
+        recent_steps.append(
+            {
+                "step": step_num,
+                "tool": tool_name,
+                "arguments": tool_args,
+                "success": res.success,
+                "status": res.status,
+                "output": res.output,
+                "error": err_dict,
+            }
+        )
+        _emit(
+            {
+                "run_id": run_id,
+                "event_type": "step",
+                "step": step_num,
+                "input_obs_seq": in_obs_seq,
+                "output_obs_seq": obs_seq,
+                "tool_call": {"tool": tool_name, "arguments": tool_args},
+                "status": res.status,
+                "error": err_dict,
+                "planning_ms": meta["latency_ms"],
+                "execution_ms": exec_ms,
+                "observation": current_obs,
+            }
+        )
+        if tool_name in {"pick", "grip"} and not res.success and pick_attempts >= limits.max_pick_attempts:
+            return _finish(False, "pick_budget_exhausted", f"Исчерпан лимит попыток захвата ({limits.max_pick_attempts}).")
