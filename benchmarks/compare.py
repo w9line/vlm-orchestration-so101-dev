@@ -98,8 +98,10 @@ def _build_backend_plugin(
 def _classify_failure_domain(reason: str, success: bool) -> str | None:
     if success:
         return None
-    if reason in {"vlm_transport_error", "timeout_exceeded"}:
+    if reason == "vlm_transport_error":
         return "network"
+    if reason == "timeout_exceeded":
+        return "timeout"
     if reason in {
         "invalid_arguments",
         "invalid_role_output",
@@ -503,6 +505,9 @@ def summarize_results(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
         passed_after_fault = sum(
             1 for x in items if x.get("fault_triggered") and x.get("success") and x.get("goal_satisfied")
         )
+        network_failures = sum(1 for x in items if x.get("failure_domain") == "network")
+        timeout_failures = sum(1 for x in items if x.get("failure_domain") == "timeout")
+        non_network_episodes = len(items) - network_failures
         summary[mode] = {
             "total": len(items),
             "scheduled": len(items),
@@ -510,10 +515,15 @@ def summarize_results(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
             "pass_rate": round(passed / len(items), 4) if items else 0.0,
             "faults_triggered": faults_triggered,
             "passed_after_target_fault": passed_after_fault,
+            "non_network_episodes": non_network_episodes,
+            "passed_after_target_fault_excluding_network_rate": (
+                round(passed_after_fault / non_network_episodes, 4) if non_network_episodes else 0.0
+            ),
             "no_target_fault_episodes": len(items) - faults_triggered,
             "natural_fault_episodes": sum(1 for x in items if x.get("natural_fault_triggered")),
             "technical_retries": sum(int(x.get("format_repairs", 0)) for x in items),
-            "network_failures": sum(1 for x in items if x.get("failure_domain") == "network"),
+            "network_failures": network_failures,
+            "timeout_failures": timeout_failures,
             "model_failures": sum(1 for x in items if x.get("failure_domain") == "model"),
             "physical_failures": sum(1 for x in items if x.get("failure_domain") == "physical"),
             "avg_elapsed_ms": round(statistics.mean(latencies), 2) if latencies else 0.0,

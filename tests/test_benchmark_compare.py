@@ -210,8 +210,47 @@ def test_benchmark_compare_vlm_transport_error_does_not_count_as_natural_fault()
     assert row["observed_errors"] == ["VLM_TRANSPORT_ERROR"]
     assert summary["vlm_single"]["natural_fault_episodes"] == 0
     assert summary["vlm_single"]["network_failures"] == 1
+    assert summary["vlm_single"]["timeout_failures"] == 0
+    assert summary["vlm_single"]["non_network_episodes"] == 0
     assert summary["vlm_single"]["faults_triggered"] == 0
     assert summary["vlm_single"]["no_target_fault_episodes"] == 1
+
+
+def test_benchmark_compare_timeout_exceeded_counts_as_timeout_not_network() -> None:
+    import time
+    from typing import Any
+    from benchmarks.compare import run_single_episode, summarize_results
+    from orchestrator.planners.vlm import VLMConfig, VLMPlanner
+
+    def _slow_planner(*_args: Any) -> dict[str, Any]:
+        time.sleep(0.05)
+        return {
+            "choices": [{"message": {"content": '{"tool": "pick", "arguments": {"target": "red_cube_01"}}'}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "cost": 0.001},
+        }
+
+    planner = VLMPlanner(
+        VLMConfig(base_url="https://routerai.ru/api/v1", model="google/gemini-3.1-flash-lite", frame_mode="none"),
+        transport=_slow_planner,
+    )
+    row = run_single_episode(
+        mode="vlm_single",
+        seed=0,
+        instruction="Move red_cube_01 to left",
+        fault_mode="grasp_failed",
+        backend="mock",
+        timeout_s=0.01,
+        planner_override=planner,
+    )
+    summary = summarize_results([row])
+    assert row["success"] is False
+    assert row["reason"] == "timeout_exceeded"
+    assert row["failure_domain"] == "timeout"
+    assert summary["vlm_single"]["network_failures"] == 0
+    assert summary["vlm_single"]["timeout_failures"] == 1
+    assert summary["vlm_single"]["non_network_episodes"] == 1
+    assert summary["vlm_single"]["passed_after_target_fault"] == 0
+    assert summary["vlm_single"]["passed_after_target_fault_excluding_network_rate"] == 0.0
 
 
 
