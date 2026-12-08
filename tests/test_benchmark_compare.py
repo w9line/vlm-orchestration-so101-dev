@@ -42,11 +42,14 @@ def test_benchmark_compare_mock_matched_grasp_failure(tmp_path: Path) -> None:
     assert len(lines) == 3
     assert summary["fixed"]["passed"] == 0
     assert summary["fixed"]["faults_triggered"] == 1
+    assert summary["fixed"]["passed_after_target_fault"] == 0
     assert summary["fixed"]["cost_known"] is True
     assert summary["deterministic"]["passed"] == 1
     assert summary["deterministic"]["faults_triggered"] == 1
+    assert summary["deterministic"]["passed_after_target_fault"] == 1
     assert summary["deterministic_roles"]["passed"] == 1
     assert summary["deterministic_roles"]["faults_triggered"] == 1
+    assert summary["deterministic_roles"]["passed_after_target_fault"] == 1
     assert summary["deterministic_roles"]["total_http_requests"] == 0
 
 
@@ -131,6 +134,52 @@ def test_benchmark_compare_counts_vlm_single_http_without_usage_and_marks_unknow
     assert row["http_requests"] == 2
     assert row["cost_known"] is False
     assert row["cost_rub"] is None
+
+
+def test_benchmark_compare_does_not_count_natural_grasp_failed_as_injected_fault(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import benchmarks.compare as cmp_mod
+    from plugins.mock import MockOraclePlugin
+
+    # Simulate natural backend GRASP_FAILED (NO synthetic_interface_fault / fault_source details).
+    monkeypatch.setattr(
+        cmp_mod,
+        "_build_backend_plugin",
+        lambda **_kw: (MockOraclePlugin(seed=0, fail_pick_attempts={1}, enable_release=True), "mock-nat", None),
+    )
+
+    # 1. Under fault_mode='grasp_failed', natural GRASP_FAILED must NOT increment faults_triggered or passed_after_target_fault.
+    rows_g, summary_g = run_comparison_suite(
+        seeds=[0],
+        modes=["deterministic"],
+        fault_mode="grasp_failed",
+        backend="mock",
+    )
+    assert rows_g[0]["success"] is True
+    assert rows_g[0]["goal_satisfied"] is True
+    assert rows_g[0]["fault_triggered"] is False
+    assert rows_g[0]["natural_fault_triggered"] is True
+    assert rows_g[0]["natural_errors"] == ["GRASP_FAILED"]
+    assert rows_g[0]["injected_errors"] == []
+    assert summary_g["deterministic"]["faults_triggered"] == 0
+    assert summary_g["deterministic"]["passed_after_target_fault"] == 0
+    assert summary_g["deterministic"]["natural_fault_episodes"] == 1
+
+    # 2. Under fault_mode='none', natural GRASP_FAILED also keeps fault_triggered=False and faults_triggered=0.
+    rows_n, summary_n = run_comparison_suite(
+        seeds=[0],
+        modes=["deterministic"],
+        fault_mode="none",
+        backend="mock",
+    )
+    assert rows_n[0]["success"] is True
+    assert rows_n[0]["fault_triggered"] is False
+    assert rows_n[0]["natural_fault_triggered"] is True
+    assert summary_n["deterministic"]["faults_triggered"] == 0
+    assert summary_n["deterministic"]["passed_after_target_fault"] == 0
+    assert summary_n["deterministic"]["natural_fault_episodes"] == 1
+
 
 
 

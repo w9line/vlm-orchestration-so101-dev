@@ -71,27 +71,28 @@ def _build_backend_plugin(
 ) -> tuple[Any, str, str | None]:
     if backend == "mock":
         from plugins.mock import MockOraclePlugin
-
-        plugin = MockOraclePlugin(
-            seed=seed,
-            fail_pick_attempts={1} if fault_mode == "grasp_failed" else None,
-            fail_place_object_lost_attempts={1} if fault_mode == "object_lost" else None,
-            enable_release=True,
+        from plugins.oracle import (
+            SyntheticFirstGraspFaultPlugin,
+            SyntheticFirstPlaceObjectLostPlugin,
         )
-        return plugin, "mock", ("injected_adapter_fault" if fault_mode != "none" else None)
 
-    from plugins.oracle import (
-        OraclePluginAdapter,
-        SyntheticFirstGraspFaultPlugin,
-        SyntheticFirstPlaceObjectLostPlugin,
-    )
+        base: Any = MockOraclePlugin(seed=seed, enable_release=True)
+        sha = "mock"
+    else:
+        from plugins.oracle import (
+            OraclePluginAdapter,
+            SyntheticFirstGraspFaultPlugin,
+            SyntheticFirstPlaceObjectLostPlugin,
+        )
 
-    base = OraclePluginAdapter(seed=seed, scenario=scenario)
+        base = OraclePluginAdapter(seed=seed, scenario=scenario)
+        sha = PINNED_ORACLE_BACKEND_SHA
+
     if fault_mode == "grasp_failed":
-        return SyntheticFirstGraspFaultPlugin(base), PINNED_ORACLE_BACKEND_SHA, "injected_adapter_fault"
+        return SyntheticFirstGraspFaultPlugin(base), sha, "injected_adapter_fault"
     if fault_mode == "object_lost":
-        return SyntheticFirstPlaceObjectLostPlugin(base), PINNED_ORACLE_BACKEND_SHA, "injected_adapter_fault"
-    return base, PINNED_ORACLE_BACKEND_SHA, None
+        return SyntheticFirstPlaceObjectLostPlugin(base), sha, "injected_adapter_fault"
+    return base, sha, None
 
 
 def _classify_failure_domain(reason: str, success: bool) -> str | None:
@@ -156,18 +157,37 @@ def _count_deterministic_roles(events: tuple[dict[str, Any], ...]) -> int:
     return sum(1 for ev in events if ev.get("event_type") == "role_decision")
 
 
-def _extract_fault_signals(events: tuple[dict[str, Any], ...], fault_mode: FaultMode) -> tuple[bool, list[str]]:
-    codes: list[str] = []
+def _extract_fault_signals(
+    events: tuple[dict[str, Any], ...],
+    fault_mode: FaultMode,
+) -> tuple[bool, bool, list[str], list[str], list[str]]:
+    """Distinguish scheduled synthetic faults (`synthetic_interface_fault=True`) from natural failures."""
+    all_codes: list[str] = []
+    injected_codes: list[str] = []
+    natural_codes: list[str] = []
+
     for ev in events:
         if ev.get("event_type") == "step" and isinstance(ev.get("error"), dict):
-            code = ev["error"].get("code")
-            if isinstance(code, str) and code:
-                codes.append(code)
-    if fault_mode == "grasp_failed":
-        return ("GRASP_FAILED" in codes), codes
-    if fault_mode == "object_lost":
-        return ("OBJECT_LOST" in codes), codes
-    return bool(codes), codes
+            err = ev["error"]
+            code = err.get("code")
+            if not isinstance(code, str) or not code:
+                continue
+            all_codes.append(code)
+            details = err.get("details")
+            is_injected = (
+                isinstance(details, dict)
+                and details.get("synthetic_interface_fault") is True
+                and details.get("fault_source") == "injected_adapter_fault"
+            )
+            if is_injected:
+                injected_codes.append(code)
+            else:
+                natural_codes.append(code)
+
+    target_code = {"grasp_failed": "GRASP_FAILED", "object_lost": "OBJECT_LOST"}.get(fault_mode)
+    target_triggered = bool(target_code and target_code in injected_codes)
+    natural_triggered = bool(natural_codes)
+    return target_triggered, natural_triggered, all_codes, injected_codes, natural_codes
 
 
 def _default_model_label(mode: CompareMode) -> str:
@@ -334,7 +354,10 @@ def run_single_episode(
 
         elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
         fv = result.final_verify or {}
-        fault_triggered, observed_errors = _extract_fault_signals(result.events, fault_mode)
+        goal_satisfied = bool(fv.get("goal_satisfied", False))
+        fault_triggered, natural_fault_triggered, observed_errors, injected_errors, natural_errors = (
+            _extract_fault_signals(result.events, fault_mode)
+        )
         return {
             "mode": mode,
             "planner_mode": result.planner_mode,
@@ -345,12 +368,16 @@ def run_single_episode(
             "fault_mode": fault_mode,
             "fault_source": fault_source,
             "fault_triggered": fault_triggered,
+            "natural_fault_triggered": natural_fault_triggered,
             "observed_errors": observed_errors,
+            "injected_errors": injected_errors,
+            "natural_errors": natural_errors,
+            "recovered_after_target_fault": bool(fault_triggered and result.success and goal_satisfied),
             "limits": limits_dict,
             "success": result.success,
             "reason": result.reason,
             "failure_domain": _classify_failure_domain(result.reason, result.success),
-            "goal_satisfied": bool(fv.get("goal_satisfied", False)),
+            "goal_satisfied": goal_satisfied,
             "gripper_released": bool(fv.get("gripper_released", False)),
             "verify_status": fv.get("status", "unknown"),
             "actions": result.steps_executed,
@@ -410,7 +437,11 @@ def run_single_episode(
             "fault_mode": fault_mode,
             "fault_source": fault_source,
             "fault_triggered": False,
+            "natural_fault_triggered": False,
             "observed_errors": [],
+            "injected_errors": [],
+            "natural_errors": [],
+            "recovered_after_target_fault": False,
             "limits": limits_dict,
             "success": False,
             "reason": reason,
@@ -456,6 +487,10 @@ def summarize_results(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
             "passed": passed,
             "pass_rate": round(passed / len(items), 4) if items else 0.0,
             "faults_triggered": sum(1 for x in items if x.get("fault_triggered")),
+            "passed_after_target_fault": sum(
+                1 for x in items if x.get("fault_triggered") and x.get("success") and x.get("goal_satisfied")
+            ),
+            "natural_fault_episodes": sum(1 for x in items if x.get("natural_fault_triggered")),
             "avg_elapsed_ms": round(statistics.mean(latencies), 2) if latencies else 0.0,
             "p50_elapsed_ms": round(statistics.median(latencies), 2) if latencies else 0.0,
             "total_http_requests": sum(int(x["http_requests"]) for x in items),
