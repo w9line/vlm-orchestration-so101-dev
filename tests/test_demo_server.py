@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from demo import server as demo_server
 from demo.server import create_server
 from orchestrator.contracts import ToolResult
 from plugins.mock import MockOraclePlugin
@@ -278,3 +279,37 @@ def test_demo_server_realtime_mujoco_streams_live_frames_and_phases() -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+
+def test_local_env_loads_model_settings_and_preserves_console_alias(tmp_path, monkeypatch):
+    for name in demo_server._LOCAL_ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("UNRELATED_TEST_ENV", raising=False)
+    monkeypatch.setenv("ROUTERAI_API_KEY", "console-fixture")
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        '# Local settings\nMTR_API_KEY="file-fixture"\nMTR_MODEL=gemini-fixture\n'
+        'UNRELATED_TEST_ENV=ignored\n',
+        encoding="utf-8-sig",
+    )
+
+    demo_server.load_local_env(env_file)
+
+    assert demo_server.os.environ["ROUTERAI_API_KEY"] == "console-fixture"
+    assert "MTR_API_KEY" not in demo_server.os.environ
+    assert demo_server.os.environ["MTR_MODEL"] == "gemini-fixture"
+    assert "UNRELATED_TEST_ENV" not in demo_server.os.environ
+
+
+def test_demo_main_reports_occupied_port(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(demo_server, "_INDEX_HTML_PATH", tmp_path / "demo" / "index.html")
+    with create_server(port=0, default_backend="mock") as first:
+        port = first.server_address[1]
+        with pytest.raises(SystemExit) as exc:
+            demo_server.main(["--port", str(port), "--backend", "mock"])
+
+    assert exc.value.code == 1
+    error = capsys.readouterr().err
+    assert str(port) in error
+    assert "--port" in error

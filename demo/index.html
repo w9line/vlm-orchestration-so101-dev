@@ -850,6 +850,15 @@
         $("phaseBanner").textContent = text;
       }
 
+      function showRunStartError(message) {
+        setServerBusy(false);
+        resetPipeline(message);
+        $("livePhasePill").className = "pill err";
+        $("livePhasePill").textContent = "Ошибка запуска";
+        $("statusHint").textContent = message;
+        $("timeline").replaceChildren(document.createTextNode(message));
+      }
+
       function updatePipelineStage(rawPhase, text, isWarn = false) {
         const stage = phaseToStage[rawPhase];
         if (!stage) return;
@@ -1406,8 +1415,7 @@
           });
           const data = await resp.json();
           if (!resp.ok) {
-            setServerBusy(false);
-            $("statusHint").textContent = data.message || data.error || `Ошибка ${resp.status}`;
+            showRunStartError(data.message || data.error || `Ошибка ${resp.status}`);
             return;
           }
 
@@ -1449,8 +1457,7 @@
             refreshHealth();
           };
         } catch (err) {
-          setServerBusy(false);
-          $("statusHint").textContent = `Сетевая ошибка: ${err}`;
+          showRunStartError(`Не удалось запустить эпизод: ${err.message}`);
         }
       });
 

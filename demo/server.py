@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -9,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import threading
 import time
 from typing import Any, Callable
@@ -37,6 +39,31 @@ _MAX_BODY_BYTES = 64 * 1024
 _MAX_KEPT_RUNS = 4
 _MAX_FRAMES_PER_RUN = 500
 _MUJOCO_CONTROL_HZ = 30.0
+_LOCAL_ENV_ALIASES = {
+    f"{prefix}_{suffix}": (f"{other}_{suffix}",)
+    for prefix, other in (("MTR", "ROUTERAI"), ("ROUTERAI", "MTR"))
+    for suffix in ("BASE_URL", "API_KEY", "MODEL")
+}
+_LOCAL_ENV_NAMES = _LOCAL_ENV_ALIASES.keys() | {
+    "LOCAL_VLM_BASE_URL", "LOCAL_VLM_API_KEY", "LOCAL_VLM_MODEL",
+}
+
+
+def load_local_env(path: Path) -> None:
+    """Load supported model settings without replacing the process environment."""
+    if not path.is_file():
+        return
+    inherited = set(os.environ)
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        name, sep, value = line.partition("=")
+        name = name.strip()
+        if not sep or name not in _LOCAL_ENV_NAMES:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+            value = value[1:-1]
+        if value and not any(alias in inherited for alias in _LOCAL_ENV_ALIASES.get(name, ())):
+            os.environ.setdefault(name, value)
 
 
 def _vlm_key_configured() -> bool:
@@ -845,7 +872,12 @@ class _DemoHandler(BaseHTTPRequestHandler):
 
 class DemoHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self) -> None:
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
     def __init__(self, server_address: tuple[str, int], manager: DemoSessionManager) -> None:
         self.manager = manager
@@ -881,7 +913,16 @@ def main(argv: list[str] | None = None) -> int:
         help="Default execution backend (default: oracle).",
     )
     args = parser.parse_args(argv)
-    server = create_server(host=args.host, port=args.port, default_backend=args.backend)
+    try:
+        load_local_env(_INDEX_HTML_PATH.parent.parent / ".env")
+    except (OSError, UnicodeError):
+        parser.exit(1, "Не удалось прочитать локальный .env. Проверьте путь, права и кодировку UTF-8.\n")
+    try:
+        server = create_server(host=args.host, port=args.port, default_backend=args.backend)
+    except OSError as exc:
+        if exc.errno in {errno.EADDRINUSE, 10048, 10013} or getattr(exc, "winerror", None) in {10048, 10013}:
+            parser.exit(1, f"Порт {args.port} уже занят или недоступен. Закройте старое окно demo.server или укажите --port.\n")
+        raise
     actual_host, actual_port = server.server_address[:2]
     print(f"SO-101 Test Bench running at http://{actual_host}:{actual_port} (backend={args.backend})", flush=True)
     try:
