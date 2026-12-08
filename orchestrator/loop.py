@@ -8,7 +8,7 @@ import re
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .contracts import (
     Decision,
@@ -217,6 +217,7 @@ def run(
     backend_sha: str = "unknown",
     fault_source: str | None = None,
     trace_path: str | Path | None = None,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> RunResult:
     """Execute one bounded observe -> plan -> validate -> act -> observe -> verify -> replan episode."""
     limits = limits or RunLimits()
@@ -241,6 +242,14 @@ def run(
 
     def _deadline_exceeded() -> bool:
         return (time.monotonic() - start_monotonic) >= limits.timeout_s
+
+    def _emit(event: dict[str, Any]) -> None:
+        events.append(event)
+        if on_event is not None:
+            try:
+                on_event(dict(event))
+            except Exception:  # noqa: BLE001
+                pass
 
     def _base_event(event_type: str, step: int) -> dict[str, Any]:
         return {
@@ -286,7 +295,7 @@ def run(
             "final_report": final_report.to_dict(),
             "elapsed_ms": round((time.monotonic() - start_monotonic) * 1000.0, 2),
         }
-        events.append(final_event)
+        _emit(final_event)
         trace_str: str | None = None
         if trace_path is not None:
             path_obj = Path(trace_path)
@@ -315,30 +324,30 @@ def run(
     try:
         catalog = ToolCatalog.from_plugin(plugin, allowed_motion_tools=limits.allowed_motion_tools)
     except Exception:  # noqa: BLE001
-        events.append({**_base_event("error", 0), "error": {"code": "BACKEND_UNAVAILABLE", "retryable": False}})
+        _emit({**_base_event("error", 0), "error": {"code": "BACKEND_UNAVAILABLE", "retryable": False}})
         return _finish(False, "backend_unavailable")
 
     if not catalog.has_required_loop_tools():
-        events.append({**_base_event("error", 0), "error": {"code": "MISSING_REQUIRED_TOOLS", "retryable": False}})
+        _emit({**_base_event("error", 0), "error": {"code": "MISSING_REQUIRED_TOOLS", "retryable": False}})
         return _finish(False, "backend_unavailable")
 
     allowed_tuple = catalog.sorted_motion_specs()
-    events.append({**_base_event("tool_catalog", 0), "catalog": catalog.summary_for_trace()})
+    _emit({**_base_event("tool_catalog", 0), "catalog": catalog.summary_for_trace()})
 
     # 2. Check goal grounding completeness (never let blank target_object slip into motion!).
     goal_target, goal_destination = extract_goal_target_and_destination(goal)
     if goal_target is None or goal_destination is None:
-        events.append({**_base_event("goal_check", 0), "status": "stopped", "reason": "ambiguous_goal"})
+        _emit({**_base_event("goal_check", 0), "status": "stopped", "reason": "ambiguous_goal"})
         return _finish(False, "ambiguous_goal")
 
     # 3. Initial observe + independent verify.
     obs_res, obs_exc = _safe_invoke(plugin, "observe", {})
     if obs_exc is not None or obs_res is None:
-        events.append({**_base_event("initial_observe", 0), "status": "failed", "error": {"code": "BACKEND_UNAVAILABLE", "retryable": False}})
+        _emit({**_base_event("initial_observe", 0), "status": "failed", "error": {"code": "BACKEND_UNAVAILABLE", "retryable": False}})
         return _finish(False, "backend_unavailable")
     current_obs = _extract_observation(obs_res)
     if current_obs is None:
-        events.append({
+        _emit({
             **_base_event("initial_observe", 0),
             "action_id": _sanitize_code(obs_res.action_id, "unknown"),
             "status": _sanitize_code(obs_res.status, "failed"),
@@ -349,10 +358,10 @@ def run(
 
     ver_res, ver_exc = _safe_invoke(plugin, "verify", {"predicate": goal.predicate})
     if ver_exc is not None or ver_res is None:
-        events.append({**_base_event("initial_verify", 0), "status": "failed", "error": {"code": "BACKEND_UNAVAILABLE", "retryable": False}})
+        _emit({**_base_event("initial_verify", 0), "status": "failed", "error": {"code": "BACKEND_UNAVAILABLE", "retryable": False}})
         return _finish(False, "backend_unavailable")
     goal_met, last_verify_summary = _evaluate_verify(ver_res, current_obs)
-    events.append({
+    _emit({
         **_base_event("initial_check", 0),
         "obs_seq": obs_seq,
         "action_id": _sanitize_code(ver_res.action_id, "unknown"),
@@ -366,7 +375,7 @@ def run(
 
     # 4. Initial plan synthesis ("Анализирует задачу и составляет план").
     active_plan = build_plan(goal, current_obs, catalog, version=1, status="active")
-    events.append({**_base_event("plan_created", 0), "obs_seq": obs_seq, "plan": active_plan.to_dict()})
+    _emit({**_base_event("plan_created", 0), "obs_seq": obs_seq, "plan": active_plan.to_dict()})
 
     # 5. Main bounded step loop.
     while True:
@@ -399,7 +408,7 @@ def run(
                     status="replanned",
                     note=note,
                 )
-                events.append({
+                _emit({
                     **_base_event("plan_updated", step_num),
                     "obs_seq": input_obs_seq,
                     "plan": active_plan.to_dict(),
@@ -435,7 +444,7 @@ def run(
                 decision = planner.choose(ctx)
             except FrameUnavailableError:
                 planning_ms += (time.monotonic() - t0) * 1000.0
-                events.append({
+                _emit({
                     **_base_event("step", step_num),
                     "input_obs_seq": input_obs_seq,
                     "planning_ms": round(planning_ms, 2),
@@ -447,7 +456,7 @@ def run(
                 return _finish(False, "frame_unavailable")
             except PlannerTransportError:
                 planning_ms += (time.monotonic() - t0) * 1000.0
-                events.append({
+                _emit({
                     **_base_event("step", step_num),
                     "input_obs_seq": input_obs_seq,
                     "planning_ms": round(planning_ms, 2),
@@ -465,7 +474,7 @@ def run(
             planning_ms += (time.monotonic() - t0) * 1000.0
 
             if _deadline_exceeded():
-                events.append({
+                _emit({
                     **_base_event("step", step_num),
                     "input_obs_seq": input_obs_seq,
                     "planning_ms": round(planning_ms, 2),
@@ -477,7 +486,7 @@ def run(
 
             if decision.type == "stop":
                 stop_reason = _sanitize_code(decision.reason, "planner_stopped")
-                events.append({
+                _emit({
                     **_base_event("step", step_num),
                     "input_obs_seq": input_obs_seq,
                     "decision": {"type": "stop", "reason": stop_reason},
@@ -525,7 +534,7 @@ def run(
             else:
                 reason = "invalid_arguments"
             rejected_tool = _sanitize_code(decision.tool, "invalid") if (decision and decision.tool) else None
-            events.append({
+            _emit({
                 **_base_event("step", step_num),
                 "input_obs_seq": input_obs_seq,
                 "rejected_tool": rejected_tool,
@@ -539,7 +548,7 @@ def run(
 
         # Re-check deadline immediately before motion dispatch.
         if _deadline_exceeded():
-            events.append({
+            _emit({
                 **_base_event("step", step_num),
                 "input_obs_seq": input_obs_seq,
                 "tool_call": validated_call.to_dict(),
@@ -552,7 +561,7 @@ def run(
 
         # Check pick-specific budget BEFORE dispatch.
         if validated_call.tool == "pick" and pick_attempts >= limits.max_pick_attempts:
-            events.append({
+            _emit({
                 **_base_event("step", step_num),
                 "input_obs_seq": input_obs_seq,
                 "tool_call": validated_call.to_dict(),
@@ -576,7 +585,7 @@ def run(
         obs_after, obs_after_exc = _safe_invoke(plugin, "observe", {})
         fresh_obs = _extract_observation(obs_after) if (obs_after and obs_after_exc is None) else None
         if fresh_obs is None:
-            events.append({
+            _emit({
                 **_base_event("step", step_num),
                 "input_obs_seq": input_obs_seq,
                 "action_id": _sanitize_code(act_res.action_id, "unknown") if act_res else None,
@@ -595,7 +604,7 @@ def run(
         # Independent verify after fresh observe (also after ambiguous action exception).
         ver_after, ver_after_exc = _safe_invoke(plugin, "verify", {"predicate": goal.predicate})
         if ver_after_exc is not None or ver_after is None:
-            events.append({
+            _emit({
                 **_base_event("step", step_num),
                 "input_obs_seq": input_obs_seq,
                 "output_obs_seq": output_obs_seq,
@@ -613,7 +622,7 @@ def run(
 
         if act_exc is not None or act_res is None:
             steps_taken_log.append(f"{step_num}:{validated_call.tool}->exception")
-            events.append({
+            _emit({
                 **_base_event("step", step_num),
                 "input_obs_seq": input_obs_seq,
                 "input_sim_time_s": input_sim_time_s,
@@ -682,7 +691,7 @@ def run(
             "observation": _compact_observation(current_obs),
             "verify": last_verify_summary,
         }
-        events.append(step_event)
+        _emit(step_event)
         last_step_summary = {
             "step": step_num,
             "action_id": _sanitize_code(act_res.action_id, "unknown"),

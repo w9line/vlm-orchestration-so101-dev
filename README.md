@@ -14,12 +14,13 @@ VLM-ready bounded agent loop and swappable plugin adapters for the SO-101 manipu
 - **Swappable planners (`orchestrator/planners/`):**
   - `DeterministicPlanner` — rule-based baseline operating on the exact same `StepContext` (`obs_seq`, `plan`, `failure_analysis`).
   - `VLMPlanner` — sequential OpenAI-compatible Chat Completions client defaulting to **Gemini 3.1 Flash-Lite** (`google/gemini-3.1-flash-lite`) via **RouterAI** (`https://routerai.ru/api/v1`, key in local `MTR_API_KEY`), with local fallback `qwen4-35b-a3b-uncensored` (`http://127.0.0.1:8080/v1`) and stdlib `rgb8/base64 → PNG` frame encoding.
+- **Local simulator test bench (`demo/`):** single-worker `127.0.0.1:8765` HTTP/SSE panel displaying live **Front** & **Wrist** MuJoCo camera streams, scene object state, command input & quick presets, `Deterministic` / `VLM` planner toggle, explicit synthetic fault switches (`grasp_failed`, `object_lost`), live `ExecutionPlan` & `FailureAnalysis` timeline, frame history scrubbing, and `FinalReport`.
 - **Team-ready AI docs:** [AGENTS.md](AGENTS.md), [docs/CONTRACTS.md](docs/CONTRACTS.md), [docs/STATUS.md](docs/STATUS.md).
 
 ## Tech Stack
 - Python `>=3.12` (verified on `3.12.10` / Windows)
-- `pytest` (fast offline unit suite: **53/53 passed**)
-- `so101-oracle-backend` @ `234b140` + `mujoco 4.1.0` (full suite including 8 MuJoCo scenarios: **61/61 passed**)
+- `pytest` (fast offline unit suite: **58/58 passed**)
+- `so101-oracle-backend` @ `234b140` + `mujoco 4.1.0` (full suite including 8 MuJoCo scenarios: **66/66 passed**)
 
 ## Getting Started (Windows PowerShell)
 
@@ -60,6 +61,9 @@ Run the full test suite and CLI scenarios:
 
 # 3. Synthetic first OBJECT_LOST (injected_adapter_fault) + replanning
 .\.venv\Scripts\python.exe -m orchestrator.cli --instruction "Move red_cube_01 to left" --backend oracle-object-lost --seed 0 --trace-out artifacts/traces/seed0_injected_object_lost_recovery.jsonl
+
+# 4. Local Simulator Test Bench UI (http://127.0.0.1:8765)
+.\.venv\Scripts\python.exe -m demo.server --host 127.0.0.1 --port 8765 --backend oracle
 ```
 
 ## Configuration (Live VLM)

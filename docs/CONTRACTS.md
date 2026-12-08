@@ -67,3 +67,12 @@
 - **Основной профиль VLM (`routerai` / `mtr`):** `google/gemini-3.1-flash-lite` через RouterAI (`https://routerai.ru/api/v1`), ключ в локальной переменной `MTR_API_KEY` (или `ROUTERAI_API_KEY`).
 - **Резервный профиль (`local_qwen`):** `qwen4-35b-a3b-uncensored` на `http://127.0.0.1:8080/v1`.
 - Передаёт `goal_instruction`, `goal_predicate`, `obs_seq`, `scene_state`, `active_plan`, `last_step`, `failure_analysis`, `budgets`, `allowed_tools` и (при `frame_mode="front"|"wrist"`) PNG-кадр в виде `data:image/png;base64,...`.
+
+## 8. Локальный тестовый стенд (`demo/server.py`, `demo/index.html`)
+- Сервер слушает **строго loopback** (`127.0.0.1`, по умолчанию порт `8765`); один worker владеет активным сеансом MuJoCo под блокировкой. API-ключи (`MTR_API_KEY` / `ROUTERAI_API_KEY`) остаются на сервере и не отдаются в браузер.
+- `GET /api/health` — статус готовности (`ok`, `busy`, `active_run_id`, `backend_sha`, `vlm_key_configured`).
+- `GET /api/preview?seed=0&backend=oracle|mock&camera=front|wrist` и `GET /api/preview_state` — начальный рендер сцены и `observe()` до старта эпизода (`409` при занятом симуляторе).
+- `POST /api/runs` — запускает эпизод (`instruction`, `planner_mode`, `fault_mode`: `none | grasp_failed | object_lost`, обратная совместимость `inject_grasp_failure: bool`, `seed`, `frame_mode`, `backend`); возвращает `202` + `run_id` или **`409 Conflict`** при занятом симуляторе.
+- `GET /api/runs/{run_id}/events` — SSE (`text/event-stream`) с живыми событиями (`goal_resolved`, `tool_catalog`, `initial_check`, `plan_created`, `plan_updated`, `step`, `final`) через необязательный `on_event` в `orchestrator.loop.run(...)`.
+- `GET /api/runs/{run_id}/frame/{front|wrist}?seq=N` — PNG-кадр шага `seq` (или последний доступный кадр).
+- Искусственные сбои (`grasp_failed`, `object_lost`) явно маркируются на UI и в событиях как `injected_adapter_fault` (`synthetic_fault=true`).

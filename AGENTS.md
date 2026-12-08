@@ -13,14 +13,15 @@
 - `orchestrator/tool_catalog.py` — динамическое чтение `plugin.list_tools()` (`observation` / `motion` / `verification`) и пред-валидация JSON Schema.
 - `orchestrator/goal_resolver.py` — привязка фразы пользователя к реальным объектам из `observe()` (все 4 цвета/падежи, точный ID, отлов дубликатов `ambiguous_goal`, отсутствующих `target_not_found` и неподдерживаемых `unsupported_goal` без движения).
 - `orchestrator/failure_analysis.py` — классификация сбоев (`GRASP_FAILED`, `OBJECT_LOST` независимо от флага `retryable` в бэкенде, `GRIPPER_OCCUPIED` с авто-`release`), перепланирование (`build_plan`) и структурированный отчёт (`FinalReport`).
-- `orchestrator/loop.py` — полный цикл по схеме Miro (`tool_catalog` → `observe` → `goal_check` → `verify` → `plan` → цикл шагов с проверкой схемы, инвариантов сцены и дедлайна → свежее `observe` + `verify` → `FailureAnalyzer`/переплан → `FinalReport`).
+- `orchestrator/loop.py` — полный цикл по схеме Miro (`tool_catalog` → `observe` → `goal_check` → `verify` → `plan` → цикл шагов с проверкой схемы, инвариантов сцены и дедлайна → свежее `observe` + `verify` → `FailureAnalyzer`/переплан → `FinalReport`) с необязательным хуком `on_event` для live-панели.
 - `orchestrator/planners/` — `DeterministicPlanner` (офлайн/бейзлайн) и `VLMPlanner` (`google/gemini-3.1-flash-lite` через RouterAI + резерв `local_qwen`).
+- `demo/` — локальный тестовый стенд (`127.0.0.1:8765`, один worker MuJoCo, живые камеры `Front`/`Wrist`, SSE-поток событий, таймлайн восстановления и `FinalReport`).
 
 ## Разнесение зон ответственности (4 участника)
 
 | Участник | Зона ответственности | Владеемые пути | Не трогать без согласования |
 | --- | --- | --- | --- |
-| **Артём** (Antigravity + Codex) | Агентный цикл, каталог тулов, GoalResolver, FailureAnalyzer, CLI, VLM-планировщик | `orchestrator/`, `tests/test_contracts_and_loop.py`, `tests/test_recovery.py`, `tests/test_review_regressions.py`, `tests/test_stage*.py`, `tests/test_vlm_planner.py` | `benchmarks/scenarios/`, `benchmarks/reports/` |
+| **Артём** (Antigravity + Codex) | Агентный цикл, каталог тулов, GoalResolver, FailureAnalyzer, CLI, VLM-планировщик, локальный стенд | `orchestrator/`, `demo/`, `tests/test_contracts_and_loop.py`, `tests/test_demo_server.py`, `tests/test_recovery.py`, `tests/test_review_regressions.py`, `tests/test_stage*.py`, `tests/test_vlm_planner.py` | `benchmarks/scenarios/`, `benchmarks/reports/` |
 | **Влад** | Адаптер симулятора, протокол сбоев, снимки, возможности бэкенда | `plugins/oracle.py`, `tests/test_oracle_integration.py` | `orchestrator/loop.py`, `orchestrator/contracts.py` |
 | **Ваня** | Постановка целей, сопоставимые сценарии, согласование метрики с Miro | `benchmarks/scenarios/`, раздел метрик в `docs/STATUS.md` | `orchestrator/`, `plugins/` |
 | **Миша** | Независимые прогоны, отчёты, материалы для защиты | `benchmarks/reports/`, сценарии демо | `orchestrator/`, `plugins/` |
@@ -35,11 +36,14 @@
 
 ## Быстрые команды проверки
 ```powershell
-# 1. Быстрые unit-тесты (без MuJoCo, API и сети) — 53 теста
+# 1. Быстрые unit-тесты (без MuJoCo, API и сети) — 58 тестов
 .\.venv\Scripts\pytest.exe -v -m "not mujoco"
 
-# 2. Полный набор тестов (включая 8 реальных MuJoCo-сценариев @ 234b140) — 61 тест
+# 2. Полный набор тестов (включая 8 реальных MuJoCo-сценариев @ 234b140) — 66 тестов
 .\.venv\Scripts\pytest.exe -v
+
+# 2a. Локальный тестовый стенд (окно симулятора Front/Wrist + окно ввода на 127.0.0.1:8765)
+.\.venv\Scripts\python.exe -m demo.server --host 127.0.0.1 --port 8765 --backend oracle
 
 # 3. CLI: штатный перенос на seed=0 в MuJoCo с записью журнала
 .\.venv\Scripts\python.exe -m orchestrator.cli --instruction "Move red_cube_01 to left" --backend oracle --seed 0 --trace-out artifacts/traces/seed0_nominal_transfer.jsonl

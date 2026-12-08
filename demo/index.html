@@ -1,0 +1,1116 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>SO-101 · Тестовый стенд оркестратора</title>
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --panel: #121722;
+      --panel-2: #171e2c;
+      --border: #253044;
+      --text: #e6edf7;
+      --muted: #8b9ab2;
+      --accent: #4c8dff;
+      --accent-soft: rgba(76, 141, 255, 0.14);
+      --ok: #2ecc71;
+      --ok-soft: rgba(46, 204, 113, 0.14);
+      --warn: #f5a623;
+      --warn-soft: rgba(245, 166, 35, 0.14);
+      --err: #ff5c6c;
+      --err-soft: rgba(255, 92, 108, 0.14);
+      --mono: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+      --sans: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 14px;
+      line-height: 1.45;
+    }
+
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 12px 20px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-weight: 600;
+      font-size: 15px;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 500;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--muted);
+    }
+    .pill.ok { color: var(--ok); border-color: rgba(46, 204, 113, 0.4); background: var(--ok-soft); }
+    .pill.warn { color: var(--warn); border-color: rgba(245, 166, 35, 0.45); background: var(--warn-soft); }
+    .pill.err { color: var(--err); border-color: rgba(255, 92, 108, 0.45); background: var(--err-soft); }
+    .pill.accent { color: #8cb7ff; border-color: rgba(76, 141, 255, 0.45); background: var(--accent-soft); }
+
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+
+    .workspace {
+      display: grid;
+      grid-template-columns: minmax(420px, 1.08fr) minmax(420px, 0.92fr);
+      gap: 16px;
+      padding: 16px 20px 28px;
+      max-width: 1680px;
+      margin: 0 auto;
+      align-items: start;
+    }
+
+    @media (max-width: 1080px) {
+      .workspace {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+    }
+
+    .card + .card {
+      margin-top: 14px;
+    }
+
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+
+    .card-title {
+      font-size: 13px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      margin: 0;
+    }
+
+    .cameras-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+    }
+
+    @media (max-width: 680px) {
+      .cameras-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .cam-box {
+      background: #070a0f;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .cam-label {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 10px;
+      font-size: 12px;
+      font-family: var(--mono);
+      color: var(--muted);
+      background: var(--panel-2);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .cam-frame-wrap {
+      position: relative;
+      aspect-ratio: 4 / 3;
+      background: #05070b;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .cam-frame-wrap img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: block;
+    }
+
+    .cam-placeholder {
+      color: var(--muted);
+      font-size: 12px;
+      text-align: center;
+      padding: 12px;
+    }
+
+    .telemetry-bar {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 8px;
+      margin-top: 12px;
+    }
+
+    .metric {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+    }
+
+    .metric .k {
+      font-size: 11px;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .metric .v {
+      font-family: var(--mono);
+      font-size: 13px;
+      margin-top: 2px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .frame-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 12px;
+    }
+
+    .frame-chip {
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+      padding: 4px 9px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-family: var(--mono);
+      cursor: pointer;
+    }
+    .frame-chip:hover { border-color: var(--accent); }
+    .frame-chip.active { background: var(--accent-soft); border-color: var(--accent); color: #fff; }
+    .frame-chip.failed { border-color: rgba(255, 92, 108, 0.5); color: #ff99a4; }
+    .frame-chip.satisfied { border-color: rgba(46, 204, 113, 0.5); color: #82e6ab; }
+
+    table.objects-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+      font-family: var(--mono);
+      margin-top: 8px;
+    }
+
+    .objects-table th, .objects-table td {
+      text-align: left;
+      padding: 6px 8px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .objects-table th {
+      color: var(--muted);
+      font-weight: 500;
+      font-family: var(--sans);
+      font-size: 11px;
+      text-transform: uppercase;
+    }
+
+    .color-swatch {
+      display: inline-block;
+      width: 9px;
+      height: 9px;
+      border-radius: 2px;
+      margin-right: 6px;
+      vertical-align: middle;
+    }
+
+    label.field-label {
+      display: block;
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 5px;
+    }
+
+    textarea, input[type="text"], input[type="number"], select {
+      width: 100%;
+      background: #0d121b;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 11px;
+      font-family: var(--sans);
+      font-size: 13px;
+      outline: none;
+    }
+
+    textarea:focus, input:focus, select:focus {
+      border-color: var(--accent);
+    }
+
+    .presets {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin: 8px 0 12px;
+    }
+
+    .preset-btn {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      border-radius: 6px;
+      padding: 4px 8px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .preset-btn:hover { color: var(--text); border-color: var(--accent); }
+
+    .controls-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+
+    .controls-grid-3 {
+      display: grid;
+      grid-template-columns: 1fr 1fr 110px;
+      gap: 10px;
+      margin-top: 10px;
+    }
+
+    @media (max-width: 600px) {
+      .controls-grid, .controls-grid-3 {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .run-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-top: 14px;
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      padding: 10px 18px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .btn-primary:hover:not(:disabled) { filter: brightness(1.08); }
+    .btn-primary:disabled { opacity: 0.55; cursor: not-allowed; }
+
+    .btn-ghost {
+      background: transparent;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      border-radius: 6px;
+      padding: 4px 10px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .btn-ghost:hover { color: var(--text); border-color: var(--accent); }
+
+    .synthetic-banner {
+      margin-top: 10px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid rgba(245, 166, 35, 0.45);
+      background: var(--warn-soft);
+      color: #ffd085;
+      font-size: 12px;
+      display: none;
+    }
+    .synthetic-banner.visible { display: block; }
+
+    .plan-steps {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .plan-step {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 7px 10px;
+      border-radius: 8px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 12px;
+    }
+
+    .timeline {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-height: 460px;
+      overflow-y: auto;
+      padding-right: 4px;
+    }
+
+    .ev-item {
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      border-radius: 8px;
+      padding: 9px 11px;
+      font-size: 12px;
+    }
+    .ev-item.ok { border-left: 3px solid var(--ok); }
+    .ev-item.failed { border-left: 3px solid var(--err); }
+    .ev-item.warn { border-left: 3px solid var(--warn); }
+    .ev-item.info { border-left: 3px solid var(--accent); }
+
+    .ev-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-family: var(--mono);
+      font-weight: 600;
+    }
+
+    .ev-meta {
+      color: var(--muted);
+      font-size: 11px;
+      font-family: var(--mono);
+      margin-top: 4px;
+    }
+
+    .ev-diag {
+      margin-top: 6px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      background: rgba(245, 166, 35, 0.1);
+      border: 1px solid rgba(245, 166, 35, 0.3);
+      color: #ffd592;
+      font-size: 12px;
+    }
+
+    .report-box {
+      border-radius: 10px;
+      padding: 12px 14px;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+    }
+    .report-box.ok { border-color: rgba(46, 204, 113, 0.5); background: var(--ok-soft); }
+    .report-box.failed { border-color: rgba(255, 92, 108, 0.5); background: var(--err-soft); }
+    .report-box.stopped { border-color: rgba(245, 166, 35, 0.5); background: var(--warn-soft); }
+
+    .report-title {
+      font-weight: 700;
+      font-size: 15px;
+      margin-bottom: 4px;
+    }
+
+    .mono { font-family: var(--mono); }
+    .muted { color: var(--muted); }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span>SO-101 · Тестовый стенд оркестратора</span>
+      <span class="pill accent">v0.3 · MuJoCo</span>
+      <span class="pill" id="backendShaPill">sha: —</span>
+    </div>
+    <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+      <span class="pill" id="vlmKeyPill">VLM ключ: проверка…</span>
+      <span class="pill ok" id="serverStatePill"><span class="dot"></span><span>Симулятор свободен</span></span>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- ЛЕВАЯ ПАНЕЛЬ: ОКНО СИМУЛЯТОРА -->
+    <section>
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">Окно симулятора · Front &amp; Wrist</h2>
+          <div style="display:flex; gap:8px; align-items:center;">
+            <span class="pill" id="frameModeBadge">Режим просмотра: Preview</span>
+            <button type="button" class="btn-ghost" id="backToLiveBtn" style="display:none;">К последнему кадру</button>
+          </div>
+        </div>
+
+        <div class="cameras-grid">
+          <div class="cam-box">
+            <div class="cam-label">
+              <span>CAM · FRONT</span>
+              <span id="frontSeqLabel">seed=0</span>
+            </div>
+            <div class="cam-frame-wrap">
+              <img id="frontCamImg" alt="Front MuJoCo camera" />
+              <div class="cam-placeholder" id="frontPlaceholder" style="display:none;">Кадр недоступен</div>
+            </div>
+          </div>
+
+          <div class="cam-box">
+            <div class="cam-label">
+              <span>CAM · WRIST</span>
+              <span id="wristSeqLabel">seed=0</span>
+            </div>
+            <div class="cam-frame-wrap">
+              <img id="wristCamImg" alt="Wrist MuJoCo camera" />
+              <div class="cam-placeholder" id="wristPlaceholder" style="display:none;">Кадр недоступен</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="telemetry-bar">
+          <div class="metric">
+            <div class="k">obs_seq</div>
+            <div class="v" id="telObsSeq">—</div>
+          </div>
+          <div class="metric">
+            <div class="k">sim_time_s</div>
+            <div class="v" id="telSimTime">—</div>
+          </div>
+          <div class="metric">
+            <div class="k">gripper</div>
+            <div class="v" id="telGripper">—</div>
+          </div>
+          <div class="metric">
+            <div class="k">held_object</div>
+            <div class="v" id="telHeld">—</div>
+          </div>
+        </div>
+
+        <div class="frame-strip" id="frameStrip"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">Состояние сцены (observe)</h2>
+          <span class="muted mono" id="sceneRunTag" style="font-size:12px;">initial preview</span>
+        </div>
+        <table class="objects-table">
+          <thead>
+            <tr>
+              <th>ID объекта</th>
+              <th>Тип</th>
+              <th>Зона</th>
+              <th>В захвате</th>
+              <th>Устойчив</th>
+            </tr>
+          </thead>
+          <tbody id="objectsBody">
+            <tr><td colspan="5" class="muted">Загрузка сцены…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ПРАВАЯ ПАНЕЛЬ: ОКНО ВВОДА И ТАЙМЛАЙН -->
+    <section>
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">Окно ввода и запуска</h2>
+          <span class="muted mono" style="font-size:11px;">127.0.0.1 · single worker</span>
+        </div>
+
+        <form id="runForm">
+          <label class="field-label" for="instructionInput">Команда манипулятору (RU / EN)</label>
+          <textarea id="instructionInput" rows="2" placeholder="Например: Перенеси красный кубик в левую зону">Перенеси красный кубик в левую зону</textarea>
+
+          <div class="presets">
+            <button type="button" class="preset-btn" data-cmd="Перенеси красный кубик в левую зону">Красный → Left</button>
+            <button type="button" class="preset-btn" data-cmd="Перенеси жёлтый кубик в правую зону">Жёлтый → Right</button>
+            <button type="button" class="preset-btn" data-cmd="Перенеси синий кубик в центр">Синий → Center</button>
+            <button type="button" class="preset-btn" data-cmd="Возьми синий кубик">Неполная цель</button>
+            <button type="button" class="preset-btn" data-cmd="Не трогай красный кубик">Отказ (отрицание)</button>
+          </div>
+
+          <div class="controls-grid">
+            <div>
+              <label class="field-label" for="plannerSelect">Планировщик</label>
+              <select id="plannerSelect">
+                <option value="deterministic">Deterministic (офлайн / бейзлайн)</option>
+                <option value="vlm">VLM · Gemini 3.1 Flash-Lite (RouterAI)</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="faultSelect">Сценарий сбоя</label>
+              <select id="faultSelect">
+                <option value="none">Штатный прогон (без инъекции)</option>
+                <option value="grasp_failed">Искусств. сбой: GRASP_FAILED (1-й pick)</option>
+                <option value="object_lost">Искусств. сбой: OBJECT_LOST (перенос)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="controls-grid-3">
+            <div>
+              <label class="field-label" for="frameModeSelect">Кадр для VLM</label>
+              <select id="frameModeSelect">
+                <option value="front">front (PNG 640×480)</option>
+                <option value="wrist">wrist (PNG 640×480)</option>
+                <option value="none">none (только Oracle JSON)</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="backendSelect">Бэкенд</label>
+              <select id="backendSelect">
+                <option value="oracle">MuJoCo Oracle</option>
+                <option value="mock">Mock stub (без MuJoCo)</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="seedInput">Seed</label>
+              <input id="seedInput" type="number" min="0" max="999" value="0" />
+            </div>
+          </div>
+
+          <div class="synthetic-banner" id="syntheticBanner">
+            ⚠ Выбран <strong>искусственный сбой адаптера (<code>injected_adapter_fault</code>)</strong>: первый шаг будет намеренно сорван обёрткой адаптера для проверки восстановления.
+          </div>
+
+          <div class="run-row">
+            <span class="muted" id="statusHint" style="font-size:12px;">Готово к запуску</span>
+            <button type="submit" class="btn-primary" id="runBtn">Запустить эпизод</button>
+          </div>
+        </form>
+      </div>
+
+      <div class="card" id="reportCard" style="display:none;">
+        <div class="card-header">
+          <h2 class="card-title">Итог · FinalReport &amp; Verify</h2>
+          <span class="mono muted" id="reportElapsed" style="font-size:12px;">—</span>
+        </div>
+        <div class="report-box" id="reportBox">
+          <div class="report-title" id="reportHeadline">—</div>
+          <div id="reportExplanation" style="font-size:13px;">—</div>
+          <div class="telemetry-bar" style="margin-top:10px;">
+            <div class="metric"><div class="k">goal_satisfied</div><div class="v" id="repSatisfied">—</div></div>
+            <div class="metric"><div class="k">verify.status</div><div class="v" id="repVerify">—</div></div>
+            <div class="metric"><div class="k">steps / picks</div><div class="v" id="repCounts">—</div></div>
+            <div class="metric"><div class="k">reason</div><div class="v" id="repReason">—</div></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">Активный план (ExecutionPlan)</h2>
+          <span class="pill" id="planStatusPill">нет плана</span>
+        </div>
+        <div class="plan-steps" id="planSteps">
+          <div class="muted" style="font-size:12px;">План появится после привязки цели к сцене.</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">Таймлайн шагов и восстановления</h2>
+          <span class="mono muted" id="timelineCount" style="font-size:12px;">0 событий</span>
+        </div>
+        <div class="timeline" id="timeline">
+          <div class="muted" style="font-size:12px;">Нажмите «Запустить эпизод», чтобы увидеть шаги цикла в реальном времени.</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    (() => {
+      const $ = (id) => document.getElementById(id);
+
+      let activeRunId = null;
+      let activeEs = null;
+      let pinnedFrameSeq = null;
+      let latestFrameSeq = null;
+      let capturedSeqs = [];
+      let eventCount = 0;
+      let currentBusy = false;
+
+      const colorHex = {
+        red: "#ef4444",
+        green: "#22c55e",
+        blue: "#3b82f6",
+        yellow: "#eab308",
+      };
+
+      function esc(str) {
+        return String(str ?? "")
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;");
+      }
+
+      function setServerBusy(busy) {
+        currentBusy = busy;
+        $("runBtn").disabled = busy;
+        const pill = $("serverStatePill");
+        if (busy) {
+          pill.className = "pill warn";
+          pill.innerHTML = '<span class="dot"></span><span>Выполняется эпизод…</span>';
+        } else {
+          pill.className = "pill ok";
+          pill.innerHTML = '<span class="dot"></span><span>Симулятор свободен</span>';
+        }
+      }
+
+      function showFrameImages(frontUrl, wristUrl, label) {
+        const frontImg = $("frontCamImg");
+        const wristImg = $("wristCamImg");
+        const frontPh = $("frontPlaceholder");
+        const wristPh = $("wristPlaceholder");
+
+        if (frontUrl) {
+          frontPh.style.display = "none";
+          frontImg.style.display = "block";
+          frontImg.src = frontUrl;
+        } else {
+          frontImg.style.display = "none";
+          frontPh.style.display = "block";
+        }
+
+        if (wristUrl) {
+          wristPh.style.display = "none";
+          wristImg.style.display = "block";
+          wristImg.src = wristUrl;
+        } else {
+          wristImg.style.display = "none";
+          wristPh.style.display = "block";
+        }
+
+        $("frontSeqLabel").textContent = label;
+        $("wristSeqLabel").textContent = label;
+      }
+
+      function loadPreview() {
+        if (currentBusy) return;
+        const seed = Number($("seedInput").value || 0);
+        const backend = $("backendSelect").value;
+        const stamp = Date.now();
+
+        if (backend === "mock") {
+          showFrameImages(null, null, `mock seed=${seed}`);
+        } else {
+          showFrameImages(
+            `/api/preview?seed=${seed}&backend=${backend}&camera=front&t=${stamp}`,
+            `/api/preview?seed=${seed}&backend=${backend}&camera=wrist&t=${stamp}`,
+            `preview seed=${seed}`
+          );
+        }
+        $("frameModeBadge").textContent = "Режим просмотра: Preview";
+        $("backToLiveBtn").style.display = "none";
+
+        fetch(`/api/preview_state?seed=${seed}&backend=${backend}`)
+          .then((r) => (r.ok ? r.json() : null))
+          .then((data) => {
+            if (data && data.observation) {
+              renderObservation(data.observation, "preview");
+              $("sceneRunTag").textContent = `preview seed=${seed}`;
+            }
+          })
+          .catch(() => {});
+      }
+
+      function selectRunFrame(runId, seq, isLive) {
+        const stamp = Date.now();
+        if (seq === null || seq === undefined) return;
+        showFrameImages(
+          `/api/runs/${runId}/frame/front?seq=${seq}&t=${stamp}`,
+          `/api/runs/${runId}/frame/wrist?seq=${seq}&t=${stamp}`,
+          `seq=${seq}`
+        );
+        if (isLive) {
+          pinnedFrameSeq = null;
+          $("frameModeBadge").textContent = `Режим просмотра: Live (seq=${seq})`;
+          $("backToLiveBtn").style.display = "none";
+        } else {
+          pinnedFrameSeq = seq;
+          $("frameModeBadge").textContent = `Архивный кадр: seq=${seq}`;
+          $("backToLiveBtn").style.display = "inline-block";
+        }
+        renderFrameStrip(runId);
+      }
+
+      function renderFrameStrip(runId) {
+        const strip = $("frameStrip");
+        strip.innerHTML = "";
+        for (const item of capturedSeqs) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "frame-chip";
+          const currentTargetSeq = pinnedFrameSeq !== null ? pinnedFrameSeq : latestFrameSeq;
+          if (item.seq === currentTargetSeq) btn.classList.add("active");
+          if (item.kind === "failed") btn.classList.add("failed");
+          if (item.kind === "satisfied") btn.classList.add("satisfied");
+          btn.textContent = `#${item.seq} ${item.label}`;
+          btn.onclick = () => selectRunFrame(runId, item.seq, item.seq === latestFrameSeq && pinnedFrameSeq === null);
+          strip.appendChild(btn);
+        }
+      }
+
+      function renderObservation(obs, obsSeq) {
+        if (!obs) return;
+        $("telObsSeq").textContent = obsSeq !== undefined && obsSeq !== null ? String(obsSeq) : "—";
+        $("telSimTime").textContent = obs.sim_time_s !== undefined && obs.sim_time_s !== null ? `${Number(obs.sim_time_s).toFixed(2)} s` : "—";
+        $("telGripper").textContent = obs.gripper ?? "—";
+        $("telHeld").textContent = obs.held_object_id ?? "none";
+
+        const body = $("objectsBody");
+        const objects = Array.isArray(obs.objects) ? obs.objects : [];
+        if (!objects.length) {
+          body.innerHTML = '<tr><td colspan="5" class="muted">Объекты не найдены</td></tr>';
+          return;
+        }
+        body.innerHTML = objects
+          .map((o) => {
+            const dotColor = colorHex[o.color] || "#64748b";
+            return `<tr>
+              <td><span class="color-swatch" style="background:${dotColor}"></span>${esc(o.id)}</td>
+              <td>${esc(o.kind)}</td>
+              <td>${esc(o.region)}</td>
+              <td>${o.held ? '<span style="color:var(--warn)">true</span>' : "false"}</td>
+              <td>${o.stable === true ? "true" : o.stable === false ? "false" : "—"}</td>
+            </tr>`;
+          })
+          .join("");
+      }
+
+      function renderPlan(plan) {
+        const container = $("planSteps");
+        const pill = $("planStatusPill");
+        if (!plan) {
+          pill.className = "pill";
+          pill.textContent = "нет плана";
+          container.innerHTML = '<div class="muted" style="font-size:12px;">План отсутствует.</div>';
+          return;
+        }
+        pill.textContent = `v${plan.version} · ${plan.status}`;
+        pill.className =
+          plan.status === "completed" ? "pill ok" :
+          plan.status === "replanned" ? "pill warn" :
+          plan.status === "aborted" ? "pill err" : "pill accent";
+
+        const steps = Array.isArray(plan.steps) ? plan.steps : [];
+        if (!steps.length) {
+          container.innerHTML = `<div class="muted" style="font-size:12px;">Шаги плана выполнены (${esc(plan.note || plan.status)}).</div>`;
+          return;
+        }
+        container.innerHTML = steps
+          .map((s, idx) => {
+            const argsStr = JSON.stringify(s.arguments || {});
+            return `<div class="plan-step">
+              <span>${idx === 0 ? "→" : "•"} ${esc(s.action)}(${esc(argsStr)})</span>
+              <span class="muted">${esc(s.rationale || "")}</span>
+            </div>`;
+          })
+          .join("");
+      }
+
+      function appendTimelineEvent(runId, ev) {
+        const tl = $("timeline");
+        if (eventCount === 0) tl.innerHTML = "";
+        eventCount += 1;
+        $("timelineCount").textContent = `${eventCount} событий`;
+
+        const div = document.createElement("div");
+        const et = ev.event_type;
+        let cls = "info";
+        let title = et;
+        let details = "";
+        let diagHtml = "";
+
+        if (et === "goal_resolved") {
+          if (ev.goal) {
+            cls = "ok";
+            title = `Цель привязана: ${ev.goal.target_object} → ${JSON.stringify(ev.goal.destination)}`;
+            if (ev.synthetic_fault) {
+              details = `Режим: ${esc(ev.planner_mode)} · ⚠ Искусственный сбой: ${esc(ev.fault_mode)} (${esc(ev.fault_source)})`;
+            } else {
+              details = `Режим: ${esc(ev.planner_mode)} · seed=${ev.seed} · backend=${esc(ev.backend)}`;
+            }
+          } else {
+            cls = "warn";
+            title = `Цель отклонена до запуска: ${ev.reason}`;
+            details = esc(ev.explanation);
+          }
+        } else if (et === "tool_catalog") {
+          const cat = ev.catalog || {};
+          const motion = (cat.motion || []).join(", ");
+          const obsTools = (cat.observation || []).join(", ");
+          const verTools = (cat.verification || []).join(", ");
+          title = `Каталог инструментов (list_tools)`;
+          details = `motion: [${esc(motion)}] · observe: [${esc(obsTools)}] · verify: [${esc(verTools)}]`;
+        } else if (et === "initial_check") {
+          cls = ev.verify?.goal_satisfied ? "ok" : "info";
+          title = `Начальная проверка (verify): ${ev.verify?.status || "unknown"}`;
+          details = `obs_seq=${ev.obs_seq} · gripper_released=${ev.verify?.gripper_released}`;
+        } else if (et === "plan_created" || et === "plan_updated") {
+          cls = et === "plan_updated" ? "warn" : "info";
+          title = et === "plan_created" ? `Создан план v${ev.plan?.version}` : `Перепланирование v${ev.plan?.version}`;
+          details = `obs_seq=${ev.obs_seq} · note=${esc(ev.plan?.note || "initial")}`;
+        } else if (et === "step") {
+          const toolName = ev.tool_call ? `${ev.tool_call.tool}(${JSON.stringify(ev.tool_call.arguments || {})})` : (ev.rejected_tool || "step");
+          const ok = ev.status === "completed";
+          cls = ok ? (ev.verify?.goal_satisfied ? "ok" : "info") : "failed";
+          title = `Шаг ${ev.step}: ${toolName} → ${ev.status}`;
+          const timings = `plan=${ev.planning_ms ?? 0}ms · exec=${ev.execution_ms ?? 0}ms · obs=${ev.input_obs_seq}→${ev.output_obs_seq ?? "?"}`;
+          const errPart = ev.error ? ` · error=${esc(ev.error.code)} (retryable=${ev.error.retryable})` : "";
+          const verPart = ev.verify ? ` · verify=${esc(ev.verify.status)}` : "";
+          details = timings + errPart + verPart;
+          if (ev.failure_analysis) {
+            const fa = ev.failure_analysis;
+            diagHtml = `<div class="ev-diag"><strong>FailureAnalysis (${esc(fa.category)}):</strong> ${esc(fa.error_code)} → <code>${esc(fa.recommended_action)}</code><br/>${esc(fa.explanation)}</div>`;
+          }
+        } else if (et === "final") {
+          cls = ev.success ? "ok" : "failed";
+          title = `Финал: ${ev.reason} (success=${ev.success})`;
+          details = `steps=${ev.steps_executed ?? 0} · pick_attempts=${ev.pick_attempts ?? 0} · elapsed=${ev.elapsed_ms ?? 0}ms`;
+        }
+
+        const frameBtn = ev.frame_seq !== undefined && ev.frame_seq !== null && (ev.cameras?.length || 0) > 0
+          ? `<button type="button" class="btn-ghost" data-seq="${ev.frame_seq}">Кадр #${ev.frame_seq}</button>`
+          : "";
+
+        div.className = `ev-item ${cls}`;
+        div.innerHTML = `
+          <div class="ev-head">
+            <span>${esc(title)}</span>
+            ${frameBtn}
+          </div>
+          <div class="ev-meta">${details}</div>
+          ${diagHtml}
+        `;
+        const btn = div.querySelector("button[data-seq]");
+        if (btn) {
+          btn.addEventListener("click", () => selectRunFrame(runId, Number(btn.dataset.seq), false));
+        }
+        tl.appendChild(div);
+        tl.scrollTop = tl.scrollHeight;
+      }
+
+      function renderFinalReport(ev) {
+        $("reportCard").style.display = "block";
+        const rep = ev.final_report || {};
+        const box = $("reportBox");
+        box.className = "report-box " + (ev.success ? "ok" : (rep.status === "stopped" ? "stopped" : "failed"));
+        $("reportHeadline").textContent = rep.headline || (ev.success ? "Задача выполнена" : "Остановлено");
+        $("reportExplanation").textContent = rep.explanation || "";
+        $("reportElapsed").textContent = `${ev.elapsed_ms ?? 0} ms`;
+        $("repSatisfied").textContent = String(Boolean(ev.verify?.goal_satisfied));
+        $("repVerify").textContent = ev.verify?.status || (ev.success ? "satisfied" : "—");
+        $("repCounts").textContent = `${ev.steps_executed ?? 0} / ${ev.pick_attempts ?? 0}`;
+        $("repReason").textContent = ev.reason || "—";
+      }
+
+      function handleEvent(runId, ev) {
+        appendTimelineEvent(runId, ev);
+
+        if (ev.observation) {
+          renderObservation(ev.observation, ev.output_obs_seq ?? ev.obs_seq ?? ev.step ?? 0);
+        }
+        if (ev.plan) {
+          renderPlan(ev.plan);
+        }
+        if (ev.frame_seq !== undefined && ev.frame_seq !== null && (ev.cameras?.length || 0) > 0) {
+          const seq = ev.frame_seq;
+          let label = ev.event_type === "goal_resolved" ? "init" :
+                      ev.event_type === "step" ? `${ev.tool_call?.tool || "step"}` :
+                      ev.event_type;
+          let kind = "normal";
+          if (ev.status === "failed" || ev.error) kind = "failed";
+          if (ev.verify?.goal_satisfied || (ev.event_type === "final" && ev.success)) kind = "satisfied";
+          if (!capturedSeqs.some((x) => x.seq === seq)) {
+            capturedSeqs.push({ seq, label, kind });
+          }
+          latestFrameSeq = seq;
+          if (pinnedFrameSeq === null) {
+            selectRunFrame(runId, seq, true);
+          } else {
+            renderFrameStrip(runId);
+          }
+        }
+        if (ev.event_type === "final") {
+          renderFinalReport(ev);
+          setServerBusy(false);
+          $("statusHint").textContent = ev.success ? "Эпизод успешно завершён" : `Завершено: ${ev.reason}`;
+          if (activeEs) {
+            activeEs.close();
+            activeEs = null;
+          }
+        }
+      }
+
+      async function refreshHealth() {
+        try {
+          const resp = await fetch("/api/health");
+          if (!resp.ok) return;
+          const h = await resp.json();
+          $("backendShaPill").textContent = `sha: ${String(h.backend_sha || "unknown").slice(0, 7)}`;
+          const kp = $("vlmKeyPill");
+          if (h.vlm_key_configured) {
+            kp.className = "pill ok";
+            kp.textContent = "VLM ключ: задан на сервере";
+          } else {
+            kp.className = "pill warn";
+            kp.textContent = "VLM ключ: не задан (только Deterministic)";
+          }
+          setServerBusy(Boolean(h.busy));
+        } catch (_) {}
+      }
+
+      $("faultSelect").addEventListener("change", () => {
+        const val = $("faultSelect").value;
+        $("syntheticBanner").classList.toggle("visible", val !== "none");
+      });
+
+      $("seedInput").addEventListener("change", loadPreview);
+      $("backendSelect").addEventListener("change", loadPreview);
+
+      $("backToLiveBtn").addEventListener("click", () => {
+        if (activeRunId && latestFrameSeq !== null) {
+          selectRunFrame(activeRunId, latestFrameSeq, true);
+        }
+      });
+
+      document.querySelectorAll(".preset-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          $("instructionInput").value = btn.dataset.cmd || "";
+        });
+      });
+
+      $("runForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        if (currentBusy) return;
+
+        const instruction = $("instructionInput").value.trim();
+        if (!instruction) {
+          $("statusHint").textContent = "Введите текст команды.";
+          return;
+        }
+
+        if (activeEs) {
+          activeEs.close();
+          activeEs = null;
+        }
+
+        const payload = {
+          instruction,
+          planner_mode: $("plannerSelect").value,
+          fault_mode: $("faultSelect").value,
+          frame_mode: $("frameModeSelect").value,
+          backend: $("backendSelect").value,
+          seed: Number($("seedInput").value || 0),
+        };
+
+        setServerBusy(true);
+        $("statusHint").textContent = "Запуск эпизода…";
+        $("reportCard").style.display = "none";
+        $("timeline").innerHTML = '<div class="muted" style="font-size:12px;">Ожидание первого наблюдения…</div>';
+        $("frameStrip").innerHTML = "";
+        renderPlan(null);
+        capturedSeqs = [];
+        eventCount = 0;
+        pinnedFrameSeq = null;
+        latestFrameSeq = null;
+
+        try {
+          const resp = await fetch("/api/runs", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          const data = await resp.json();
+          if (!resp.ok) {
+            setServerBusy(false);
+            $("statusHint").textContent = data.message || data.error || `Ошибка ${resp.status}`;
+            return;
+          }
+
+          activeRunId = data.run_id;
+          $("sceneRunTag").textContent = `run=${activeRunId} · seed=${payload.seed}`;
+          $("statusHint").textContent = `Эпизод ${activeRunId} выполняется…`;
+
+          const es = new EventSource(data.events_url);
+          activeEs = es;
+          const eventTypes = [
+            "goal_resolved",
+            "tool_catalog",
+            "initial_check",
+            "plan_created",
+            "plan_updated",
+            "step",
+            "final",
+            "error",
+            "goal_check",
+            "initial_observe",
+            "initial_verify",
+          ];
+          for (const et of eventTypes) {
+            es.addEventListener(et, (msg) => {
+              try {
+                handleEvent(activeRunId, JSON.parse(msg.data));
+              } catch (_) {}
+            });
+          }
+          es.onerror = () => {
+            if (activeEs) {
+              activeEs.close();
+              activeEs = null;
+            }
+            refreshHealth();
+          };
+        } catch (err) {
+          setServerBusy(false);
+          $("statusHint").textContent = `Сетевая ошибка: ${err}`;
+        }
+      });
+
+      refreshHealth().then(loadPreview);
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,241 @@
+"""Unit tests for the local 127.0.0.1 demo HTTP/SSE test bench server."""
+from __future__ import annotations
+
+import base64
+import json
+import threading
+import time
+import urllib.error
+import urllib.request
+from typing import Any
+
+import pytest
+
+from demo.server import create_server
+from orchestrator.contracts import ToolResult
+from plugins.mock import MockOraclePlugin
+
+
+class _FrameMockPlugin(MockOraclePlugin):
+    """MockOraclePlugin with deterministic tiny 4x3 rgb8/base64 front/wrist frames."""
+
+    def invoke_tool(self, name: str, arguments: dict[str, Any]) -> ToolResult:
+        if name == "get_frame":
+            cam = arguments.get("camera", "front")
+            pixel = b"\xdc\x32\x32" if cam == "front" else b"\x32\x82\xe6"
+            raw = pixel * (4 * 3)
+            return ToolResult(
+                action_id=f"frame-{cam}",
+                tool="get_frame",
+                success=True,
+                status="completed",
+                duration_ms=0.2,
+                output={
+                    "camera": cam,
+                    "encoding": "rgb8/base64",
+                    "width": 4,
+                    "height": 3,
+                    "data_base64": base64.b64encode(raw).decode("ascii"),
+                },
+            )
+        return super().invoke_tool(name, arguments)
+
+
+def _http_json(url: str, *, method: str = "GET", body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {"Content-Type": "application/json"} if body is not None else {}
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=10.0) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        return err.code, json.loads(err.read().decode("utf-8"))
+
+
+def _read_sse_events(url: str) -> list[dict[str, Any]]:
+    req = urllib.request.Request(url, method="GET")
+    events: list[dict[str, Any]] = []
+    with urllib.request.urlopen(req, timeout=10.0) as resp:
+        assert resp.headers.get("Content-Type", "").startswith("text/event-stream")
+        for raw_line in resp:
+            line = raw_line.decode("utf-8").rstrip("\r\n")
+            if line.startswith("data: "):
+                events.append(json.loads(line[6:]))
+    return events
+
+
+def test_demo_server_rejects_non_loopback_host() -> None:
+    with pytest.raises(ValueError):
+        create_server(host="0.0.0.0", port=0, default_backend="mock")
+
+
+def test_demo_server_serves_index_and_hides_api_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    secret_val = "mtr_super_secret_should_never_leak_9876"
+    monkeypatch.setenv("MTR_API_KEY", secret_val)
+
+    srv = create_server(host="127.0.0.1", port=0, default_backend="mock")
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    port = srv.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    try:
+        with urllib.request.urlopen(f"{base}/", timeout=5.0) as resp:
+            assert resp.status == 200
+            html = resp.read().decode("utf-8")
+            assert "SO-101" in html
+            assert secret_val not in html
+
+        code, health = _http_json(f"{base}/api/health")
+        assert code == 200
+        assert health["ok"] is True
+        assert health["busy"] is False
+        assert health["vlm_key_configured"] is True
+        assert secret_val not in json.dumps(health)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_demo_server_streams_recovery_events_and_png_frames() -> None:
+    def _factory(backend: str, fault_mode: str, seed: int, scenario: str) -> tuple[Any, str, str | None]:
+        fail_picks = {1} if fault_mode == "grasp_failed" else None
+        plugin = _FrameMockPlugin(seed=seed, fail_pick_attempts=fail_picks, enable_release=True)
+        return plugin, "mock-frames", ("injected_adapter_fault" if fault_mode != "none" else None)
+
+    srv = create_server(host="127.0.0.1", port=0, default_backend="mock", plugin_factory=_factory)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    port = srv.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    try:
+        status, started = _http_json(
+            f"{base}/api/runs",
+            method="POST",
+            body={
+                "instruction": "Перенеси красный кубик в левую зону",
+                "planner_mode": "deterministic",
+                "inject_grasp_failure": True,
+                "seed": 0,
+            },
+        )
+        assert status == 202
+        run_id = started["run_id"]
+        assert started["params"]["fault_mode"] == "grasp_failed"
+        assert started["params"]["synthetic_fault"] is True
+
+        events = _read_sse_events(f"{base}/api/runs/{run_id}/events")
+        event_types = [e["event_type"] for e in events]
+        assert "goal_resolved" in event_types
+        assert "plan_created" in event_types
+        assert "plan_updated" in event_types
+        assert event_types[-1] == "final"
+
+        final_ev = events[-1]
+        assert final_ev["success"] is True
+        assert final_ev["reason"] == "goal_satisfied"
+        assert final_ev["steps_executed"] == 3  # failed pick + retry pick + place
+        assert final_ev["pick_attempts"] == 2
+        assert final_ev["fault_source"] == "injected_adapter_fault"
+
+        # Verify PNG bytes are available both per seq and as latest frame for front & wrist.
+        with urllib.request.urlopen(f"{base}/api/runs/{run_id}/frame/front?seq=0", timeout=5.0) as resp:
+            assert resp.status == 200
+            assert resp.headers.get("Content-Type") == "image/png"
+            png_front = resp.read()
+            assert png_front.startswith(b"\x89PNG\r\n\x1a\n")
+
+        with urllib.request.urlopen(f"{base}/api/runs/{run_id}/frame/wrist", timeout=5.0) as resp:
+            assert resp.status == 200
+            assert resp.headers.get("Content-Type") == "image/png"
+            assert resp.read().startswith(b"\x89PNG\r\n\x1a\n")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_demo_server_returns_409_when_simulator_busy() -> None:
+    entered = threading.Event()
+    release_run = threading.Event()
+
+    class _SlowPlugin(_FrameMockPlugin):
+        def invoke_tool(self, name: str, arguments: dict[str, Any]) -> ToolResult:
+            if name == "pick":
+                entered.set()
+                release_run.wait(timeout=5.0)
+            return super().invoke_tool(name, arguments)
+
+    def _factory(backend: str, fault_mode: str, seed: int, scenario: str) -> tuple[Any, str, str | None]:
+        return _SlowPlugin(seed=seed, enable_release=True), "mock-slow", None
+
+    srv = create_server(host="127.0.0.1", port=0, default_backend="mock", plugin_factory=_factory)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    port = srv.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    try:
+        code1, res1 = _http_json(
+            f"{base}/api/runs",
+            method="POST",
+            body={"instruction": "Move red cube to left", "planner_mode": "deterministic"},
+        )
+        assert code1 == 202
+        assert entered.wait(timeout=3.0)
+
+        code2, res2 = _http_json(
+            f"{base}/api/runs",
+            method="POST",
+            body={"instruction": "Move red cube to right", "planner_mode": "deterministic"},
+        )
+        assert code2 == 409
+        assert res2["error"] == "simulator_busy"
+
+        release_run.set()
+        events = _read_sse_events(f"{base}/api/runs/{res1['run_id']}/events")
+        assert events[-1]["event_type"] == "final"
+        assert events[-1]["success"] is True
+
+        # Wait briefly for worker finally block to clear busy flag.
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            _, health = _http_json(f"{base}/api/health")
+            if not health["busy"]:
+                break
+            time.sleep(0.05)
+        _, health = _http_json(f"{base}/api/health")
+        assert health["busy"] is False
+    finally:
+        release_run.set()
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_demo_server_stops_cleanly_on_rejected_goal_without_motion() -> None:
+    created_plugins: list[MockOraclePlugin] = []
+
+    def _factory(backend: str, fault_mode: str, seed: int, scenario: str) -> tuple[Any, str, str | None]:
+        plugin = _FrameMockPlugin(seed=seed, enable_release=True)
+        created_plugins.append(plugin)
+        return plugin, "mock-frames", None
+
+    srv = create_server(host="127.0.0.1", port=0, default_backend="mock", plugin_factory=_factory)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    port = srv.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    try:
+        code, started = _http_json(
+            f"{base}/api/runs",
+            method="POST",
+            body={"instruction": "Не трогай красный кубик", "planner_mode": "deterministic"},
+        )
+        assert code == 202
+        events = _read_sse_events(f"{base}/api/runs/{started['run_id']}/events")
+        assert [e["event_type"] for e in events] == ["goal_resolved", "final"]
+        assert events[0]["goal"] is None
+        assert events[0]["reason"] == "unsupported_goal"
+        assert events[1]["success"] is False
+        assert events[1]["steps_executed"] == 0
+        assert created_plugins and created_plugins[0].motion_calls == []
+    finally:
+        srv.shutdown()
+        srv.server_close()

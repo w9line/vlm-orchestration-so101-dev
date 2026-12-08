@@ -22,9 +22,10 @@ dev = [
 so101-orchestrator = "orchestrator.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["orchestrator*", "plugins*"]
+include = ["orchestrator*", "plugins*", "demo*"]
 
 [tool.pytest.ini_options]
+pythonpath = ["."]
 testpaths = ["tests"]
 markers = [
   "mujoco: integration tests requiring so101-oracle-backend and MuJoCo",

@@ -1,0 +1,761 @@
+"""Local 127.0.0.1 HTTP + SSE test bench server for SO-101 MuJoCo orchestrator."""
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass, field
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import threading
+import time
+from typing import Any, Callable
+from urllib.parse import parse_qs, urlparse
+import uuid
+
+from orchestrator.contracts import PINNED_ORACLE_BACKEND_SHA, RunLimits
+from orchestrator.goal_resolver import resolve_goal_from_observation
+from orchestrator.loop import run as run_orchestrator_loop
+from orchestrator.planners.deterministic import DeterministicPlanner
+from orchestrator.planners.vlm import (
+    DEFAULT_ROUTERAI_MODEL,
+    VLMConfig,
+    VLMPlanner,
+    encode_rgb8_base64_to_png_bytes,
+)
+
+_INDEX_HTML_PATH = Path(__file__).with_name("index.html")
+_RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+_VALID_CAMERAS = ("front", "wrist")
+_VALID_PLANNER_MODES = ("deterministic", "vlm")
+_VALID_FAULT_MODES = ("none", "grasp_failed", "object_lost")
+_VALID_FRAME_MODES = ("none", "front", "wrist")
+_VALID_BACKENDS = ("oracle", "mock")
+_MAX_BODY_BYTES = 64 * 1024
+_MAX_KEPT_RUNS = 24
+
+
+def _vlm_key_configured() -> bool:
+    return bool(os.getenv("MTR_API_KEY") or os.getenv("ROUTERAI_API_KEY"))
+
+
+def _frame_output_to_png(output: Any) -> bytes | None:
+    if not isinstance(output, dict):
+        return None
+    if output.get("encoding") != "rgb8/base64":
+        return None
+    data_b64 = output.get("data_base64")
+    width = output.get("width")
+    height = output.get("height")
+    if not isinstance(data_b64, str) or not isinstance(width, int) or not isinstance(height, int):
+        return None
+    if width <= 0 or height <= 0:
+        return None
+    return encode_rgb8_base64_to_png_bytes(data_b64, width, height)
+
+
+def _capture_cameras(plugin: Any) -> dict[str, bytes]:
+    frames: dict[str, bytes] = {}
+    for cam in _VALID_CAMERAS:
+        try:
+            res = plugin.invoke_tool("get_frame", {"camera": cam})
+        except Exception:  # noqa: BLE001
+            continue
+        if res.success:
+            png = _frame_output_to_png(res.output)
+            if png is not None:
+                frames[cam] = png
+    return frames
+
+
+def _build_plugin(backend: str, fault_mode: str, seed: int, scenario: str = "tabletop") -> tuple[Any, str, str | None]:
+    if backend == "mock":
+        from plugins.mock import MockOraclePlugin
+
+        fail_picks = {1} if fault_mode == "grasp_failed" else None
+        fail_places = {1} if fault_mode == "object_lost" else None
+        plugin = MockOraclePlugin(
+            seed=seed,
+            fail_pick_attempts=fail_picks,
+            fail_place_object_lost_attempts=fail_places,
+            enable_release=True,
+        )
+        fault_source = "injected_adapter_fault" if fault_mode != "none" else None
+        return plugin, "mock", fault_source
+
+    from plugins.oracle import (
+        OraclePluginAdapter,
+        SyntheticFirstGraspFaultPlugin,
+        SyntheticFirstPlaceObjectLostPlugin,
+    )
+
+    base_plugin = OraclePluginAdapter(seed=seed, scenario=scenario)
+    if fault_mode == "grasp_failed":
+        return SyntheticFirstGraspFaultPlugin(base_plugin), PINNED_ORACLE_BACKEND_SHA, "injected_adapter_fault"
+    if fault_mode == "object_lost":
+        return SyntheticFirstPlaceObjectLostPlugin(base_plugin), PINNED_ORACLE_BACKEND_SHA, "injected_adapter_fault"
+    return base_plugin, PINNED_ORACLE_BACKEND_SHA, None
+
+
+def _compact_scene_state(obs: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(obs, dict):
+        return None
+    objects = []
+    for obj in obs.get("objects", ()):
+        if isinstance(obj, dict):
+            objects.append(
+                {
+                    "id": obj.get("id"),
+                    "color": obj.get("color"),
+                    "kind": obj.get("kind"),
+                    "region": obj.get("region"),
+                    "held": bool(obj.get("held", False)),
+                    "stable": obj.get("stable"),
+                }
+            )
+    return {
+        "sim_time_s": obs.get("sim_time_s"),
+        "gripper": obs.get("gripper"),
+        "held_object_id": obs.get("held_object_id"),
+        "objects": objects,
+    }
+
+
+@dataclass
+class DemoRunState:
+    run_id: str
+    params: dict[str, Any]
+    cond: threading.Condition = field(default_factory=threading.Condition)
+    events: list[dict[str, Any]] = field(default_factory=list)
+    frames: dict[int, dict[str, bytes]] = field(default_factory=dict)
+    latest_frames: dict[str, bytes] = field(default_factory=dict)
+    frame_seq: int = -1
+    done: bool = False
+
+    def record_frames(self, captured: dict[str, bytes]) -> int | None:
+        if not captured:
+            return None
+        with self.cond:
+            self.frame_seq += 1
+            seq = self.frame_seq
+            self.frames[seq] = dict(captured)
+            self.latest_frames.update(captured)
+            return seq
+
+    def append_event(self, event: dict[str, Any]) -> None:
+        with self.cond:
+            self.events.append(event)
+            self.cond.notify_all()
+
+    def mark_done(self) -> None:
+        with self.cond:
+            self.done = True
+            self.cond.notify_all()
+
+
+class DemoSessionManager:
+    """Single-worker owner for MuJoCo/mock episodes, live SSE events, and PNG frames."""
+
+    def __init__(
+        self,
+        *,
+        default_backend: str = "oracle",
+        plugin_factory: Callable[[str, str, int, str], tuple[Any, str, str | None]] | None = None,
+        planner_factory: Callable[[str, str, Any], Any] | None = None,
+    ) -> None:
+        self._default_backend = default_backend
+        self._plugin_factory = plugin_factory or _build_plugin
+        self._planner_factory = planner_factory
+        self._state_lock = threading.Lock()
+        self._sim_lock = threading.Lock()
+        self._busy_run_id: str | None = None
+        self._runs: dict[str, DemoRunState] = {}
+        self._preview_cache: dict[tuple[str, int], tuple[dict[str, bytes], dict[str, Any] | None]] = {}
+
+    def status(self) -> dict[str, Any]:
+        with self._state_lock:
+            return {
+                "ok": True,
+                "busy": self._busy_run_id is not None,
+                "active_run_id": self._busy_run_id,
+                "default_backend": self._default_backend,
+                "backend_sha": PINNED_ORACLE_BACKEND_SHA,
+                "vlm_model": DEFAULT_ROUTERAI_MODEL,
+                "vlm_key_configured": _vlm_key_configured(),
+            }
+
+    def get_run(self, run_id: str) -> DemoRunState | None:
+        with self._state_lock:
+            return self._runs.get(run_id)
+
+    def get_preview(self, *, seed: int, backend: str) -> tuple[dict[str, bytes], dict[str, Any] | None]:
+        key = (backend, seed)
+        with self._state_lock:
+            if self._busy_run_id is not None:
+                raise RuntimeError("simulator_busy")
+            cached = self._preview_cache.get(key)
+            if cached is not None:
+                return cached
+
+        with self._sim_lock:
+            with self._state_lock:
+                if self._busy_run_id is not None:
+                    raise RuntimeError("simulator_busy")
+                cached = self._preview_cache.get(key)
+                if cached is not None:
+                    return cached
+
+            plugin, _, _ = self._plugin_factory(backend, "none", seed, "tabletop")
+            try:
+                obs_res = plugin.invoke_tool("observe", {})
+                obs_compact = _compact_scene_state(obs_res.output if obs_res.success else None)
+                frames = _capture_cameras(plugin)
+            finally:
+                try:
+                    plugin.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+            with self._state_lock:
+                if len(self._preview_cache) >= 16:
+                    self._preview_cache.clear()
+                self._preview_cache[key] = (frames, obs_compact)
+            return frames, obs_compact
+
+    def start_run(self, payload: dict[str, Any]) -> DemoRunState:
+        instruction = payload.get("instruction")
+        if not isinstance(instruction, str) or not instruction.strip():
+            raise ValueError("instruction must be a non-empty string")
+        instruction = instruction.strip()
+
+        planner_mode = payload.get("planner_mode", "deterministic")
+        if planner_mode not in _VALID_PLANNER_MODES:
+            raise ValueError(f"planner_mode must be one of {_VALID_PLANNER_MODES}")
+
+        fault_mode = payload.get("fault_mode")
+        inject_grasp_failure = bool(payload.get("inject_grasp_failure", False))
+        if fault_mode is None:
+            fault_mode = "grasp_failed" if inject_grasp_failure else "none"
+        if fault_mode not in _VALID_FAULT_MODES:
+            raise ValueError(f"fault_mode must be one of {_VALID_FAULT_MODES}")
+
+        seed = payload.get("seed", 0)
+        if not isinstance(seed, int) or isinstance(seed, bool) or seed < 0 or seed > 9999:
+            raise ValueError("seed must be an integer in [0, 9999]")
+
+        backend = payload.get("backend", self._default_backend)
+        if backend not in _VALID_BACKENDS:
+            raise ValueError(f"backend must be one of {_VALID_BACKENDS}")
+
+        frame_mode = payload.get("frame_mode")
+        if frame_mode is None:
+            frame_mode = "front" if planner_mode == "vlm" else "none"
+        if frame_mode not in _VALID_FRAME_MODES:
+            raise ValueError(f"frame_mode must be one of {_VALID_FRAME_MODES}")
+
+        max_actions = payload.get("max_actions", 6)
+        max_pick_attempts = payload.get("max_pick_attempts", 2)
+        timeout_s = payload.get("timeout_s", 120.0)
+        if not isinstance(max_actions, int) or isinstance(max_actions, bool) or max_actions < 1 or max_actions > 20:
+            raise ValueError("max_actions must be an integer in [1, 20]")
+        if not isinstance(max_pick_attempts, int) or isinstance(max_pick_attempts, bool) or max_pick_attempts < 1 or max_pick_attempts > 10:
+            raise ValueError("max_pick_attempts must be an integer in [1, 10]")
+        if not isinstance(timeout_s, (int, float)) or isinstance(timeout_s, bool) or timeout_s <= 0 or timeout_s > 600:
+            raise ValueError("timeout_s must be in (0, 600]")
+
+        if planner_mode == "vlm" and self._planner_factory is None and not _vlm_key_configured():
+            raise ValueError("MTR_API_KEY (or ROUTERAI_API_KEY) is not configured on server for VLM mode")
+
+        run_id = uuid.uuid4().hex[:12]
+        params = {
+            "instruction": instruction,
+            "planner_mode": planner_mode,
+            "fault_mode": fault_mode,
+            "fault_source": "injected_adapter_fault" if fault_mode != "none" else None,
+            "synthetic_fault": fault_mode != "none",
+            "seed": seed,
+            "backend": backend,
+            "frame_mode": frame_mode,
+            "max_actions": max_actions,
+            "max_pick_attempts": max_pick_attempts,
+            "timeout_s": float(timeout_s),
+        }
+        state = DemoRunState(run_id=run_id, params=params)
+
+        with self._state_lock:
+            if self._busy_run_id is not None:
+                raise RuntimeError("simulator_busy")
+            self._busy_run_id = run_id
+            while len(self._runs) >= _MAX_KEPT_RUNS:
+                oldest_id = next(iter(self._runs))
+                if oldest_id != self._busy_run_id:
+                    self._runs.pop(oldest_id, None)
+                else:
+                    break
+            self._runs[run_id] = state
+
+        worker = threading.Thread(
+            target=self._run_episode_worker,
+            args=(state,),
+            name=f"so101-demo-{run_id}",
+            daemon=True,
+        )
+        worker.start()
+        return state
+
+    def _run_episode_worker(self, state: DemoRunState) -> None:
+        params = state.params
+        t0 = time.monotonic()
+        with self._sim_lock:
+            plugin = None
+            try:
+                plugin, backend_sha, fault_source = self._plugin_factory(
+                    params["backend"],
+                    params["fault_mode"],
+                    params["seed"],
+                    "tabletop",
+                )
+                limits = RunLimits(
+                    max_actions=params["max_actions"],
+                    max_pick_attempts=params["max_pick_attempts"],
+                    timeout_s=params["timeout_s"],
+                )
+
+                obs_res = plugin.invoke_tool("observe", {})
+                if not obs_res.success or not isinstance(obs_res.output, dict):
+                    state.append_event({
+                        "run_id": state.run_id,
+                        "event_type": "final",
+                        "success": False,
+                        "reason": "backend_unavailable",
+                        "steps_executed": 0,
+                        "pick_attempts": 0,
+                        "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
+                        "final_report": {
+                            "status": "failed",
+                            "headline": "Симулятор недоступен",
+                            "explanation": "Начальное наблюдение (observe) завершилось ошибкой.",
+                            "steps_taken": [],
+                            "recovery_events": [],
+                            "final_reason": "backend_unavailable",
+                        },
+                    })
+                    return
+
+                initial_frames = _capture_cameras(plugin)
+                seq0 = state.record_frames(initial_frames)
+
+                resolution = resolve_goal_from_observation(
+                    params["instruction"],
+                    obs_res.output,
+                    scenario="tabletop",
+                )
+                state.append_event({
+                    "run_id": state.run_id,
+                    "event_type": "goal_resolved",
+                    "step": 0,
+                    "instruction": params["instruction"],
+                    "planner_mode": params["planner_mode"],
+                    "fault_mode": params["fault_mode"],
+                    "fault_source": fault_source,
+                    "synthetic_fault": params["synthetic_fault"],
+                    "seed": params["seed"],
+                    "backend": params["backend"],
+                    "backend_sha": backend_sha,
+                    "goal": resolution.goal.to_dict() if resolution.goal else None,
+                    "reason": resolution.reason,
+                    "explanation": resolution.explanation,
+                    "candidates": list(resolution.candidates),
+                    "observation": _compact_scene_state(obs_res.output),
+                    "frame_seq": seq0,
+                    "cameras": sorted(initial_frames.keys()),
+                })
+
+                if resolution.goal is None:
+                    reason = resolution.reason or "ambiguous_goal"
+                    state.append_event({
+                        "run_id": state.run_id,
+                        "event_type": "final",
+                        "step": 0,
+                        "seed": params["seed"],
+                        "backend_sha": backend_sha,
+                        "planner_mode": params["planner_mode"],
+                        "fault_source": fault_source,
+                        "success": False,
+                        "reason": reason,
+                        "steps_executed": 0,
+                        "pick_attempts": 0,
+                        "candidates": list(resolution.candidates),
+                        "observation": _compact_scene_state(obs_res.output),
+                        "frame_seq": seq0,
+                        "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
+                        "final_report": {
+                            "status": "stopped",
+                            "headline": f"Команда отклонена до запуска ({reason})",
+                            "explanation": resolution.explanation,
+                            "steps_taken": [],
+                            "recovery_events": [],
+                            "final_reason": reason,
+                        },
+                    })
+                    return
+
+                if self._planner_factory is not None:
+                    planner = self._planner_factory(params["planner_mode"], params["frame_mode"], plugin)
+                elif params["planner_mode"] == "vlm":
+                    vlm_cfg = VLMConfig.from_env(
+                        profile="routerai",
+                        frame_mode=params["frame_mode"],
+                        timeout_s=min(60.0, params["timeout_s"]),
+                    )
+
+                    def _fetch_frame(camera: str) -> dict[str, Any] | None:
+                        res = plugin.invoke_tool("get_frame", {"camera": camera})
+                        return res.output if res.success else None
+
+                    planner = VLMPlanner(
+                        vlm_cfg,
+                        frame_provider=_fetch_frame if params["frame_mode"] != "none" else None,
+                    )
+                else:
+                    planner = DeterministicPlanner()
+
+                def _on_loop_event(ev: dict[str, Any]) -> None:
+                    ev_copy = dict(ev)
+                    ev_copy["demo_run_id"] = state.run_id
+                    ev_copy["synthetic_fault"] = params["synthetic_fault"]
+                    if ev_copy.get("event_type") in {"initial_check", "step", "final"}:
+                        captured = _capture_cameras(plugin)
+                        fseq = state.record_frames(captured)
+                        if fseq is not None:
+                            ev_copy["frame_seq"] = fseq
+                            ev_copy["cameras"] = sorted(captured.keys())
+                        elif state.frame_seq >= 0:
+                            ev_copy["frame_seq"] = state.frame_seq
+                    state.append_event(ev_copy)
+
+                run_orchestrator_loop(
+                    goal=resolution.goal,
+                    planner=planner,
+                    plugin=plugin,
+                    limits=limits,
+                    seed=params["seed"],
+                    scenario="tabletop",
+                    backend_sha=backend_sha,
+                    fault_source=fault_source,
+                    on_event=_on_loop_event,
+                )
+            except Exception as exc:  # noqa: BLE001
+                state.append_event({
+                    "run_id": state.run_id,
+                    "event_type": "final",
+                    "step": 0,
+                    "success": False,
+                    "reason": "server_internal_error",
+                    "steps_executed": 0,
+                    "pick_attempts": 0,
+                    "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
+                    "final_report": {
+                        "status": "failed",
+                        "headline": "Внутренняя ошибка тестового стенда",
+                        "explanation": f"Исключение типа {type(exc).__name__} при выполнении эпизода.",
+                        "steps_taken": [],
+                        "recovery_events": [],
+                        "final_reason": "server_internal_error",
+                    },
+                })
+            finally:
+                if plugin is not None:
+                    try:
+                        plugin.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                state.mark_done()
+                with self._state_lock:
+                    if self._busy_run_id == state.run_id:
+                        self._busy_run_id = None
+
+
+class _DemoHandler(BaseHTTPRequestHandler):
+    server_version = "SO101DemoServer/0.3"
+
+    @property
+    def manager(self) -> DemoSessionManager:
+        return self.server.manager  # type: ignore[attr-defined]
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A003
+        # Silence per-request console spam (and never log request payloads/secrets).
+        return
+
+    def _send_bytes(self, status: int, content_type: str, data: bytes) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _send_json(self, status: int, obj: Any) -> None:
+        raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self._send_bytes(status, "application/json; charset=utf-8", raw)
+
+    def _read_json_body(self) -> dict[str, Any]:
+        raw_len = self.headers.get("Content-Length", "0")
+        try:
+            length = int(raw_len)
+        except ValueError as exc:
+            raise ValueError("Invalid Content-Length") from exc
+        if length <= 0 or length > _MAX_BODY_BYTES:
+            raise ValueError("Request body empty or too large")
+        body = self.rfile.read(length)
+        parsed = json.loads(body.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            raise ValueError("JSON body must be an object")
+        return parsed
+
+    def do_GET(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        path = parsed.path
+        qs = parse_qs(parsed.query)
+
+        if path == "/" or path == "/index.html":
+            if not _INDEX_HTML_PATH.exists():
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "index_not_found"})
+                return
+            html = _INDEX_HTML_PATH.read_bytes()
+            self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html)
+            return
+
+        if path == "/api/health":
+            self._send_json(HTTPStatus.OK, self.manager.status())
+            return
+
+        if path == "/api/preview":
+            cam = (qs.get("camera") or ["front"])[0]
+            if cam not in _VALID_CAMERAS:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_camera"})
+                return
+            seed_str = (qs.get("seed") or ["0"])[0]
+            backend = (qs.get("backend") or [self.manager._default_backend])[0]
+            if backend not in _VALID_BACKENDS:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_backend"})
+                return
+            try:
+                seed = int(seed_str)
+                if seed < 0 or seed > 9999:
+                    raise ValueError
+            except ValueError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_seed"})
+                return
+            try:
+                frames, _ = self.manager.get_preview(seed=seed, backend=backend)
+            except RuntimeError:
+                self._send_json(HTTPStatus.CONFLICT, {"error": "simulator_busy"})
+                return
+            png = frames.get(cam)
+            if png is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "frame_unavailable"})
+                return
+            self._send_bytes(HTTPStatus.OK, "image/png", png)
+            return
+
+        if path == "/api/preview_state":
+            seed_str = (qs.get("seed") or ["0"])[0]
+            backend = (qs.get("backend") or [self.manager._default_backend])[0]
+            if backend not in _VALID_BACKENDS:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_backend"})
+                return
+            try:
+                seed = int(seed_str)
+                if seed < 0 or seed > 9999:
+                    raise ValueError
+            except ValueError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_seed"})
+                return
+            try:
+                frames, obs = self.manager.get_preview(seed=seed, backend=backend)
+            except RuntimeError:
+                self._send_json(HTTPStatus.CONFLICT, {"error": "simulator_busy"})
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "seed": seed,
+                    "backend": backend,
+                    "cameras": sorted(frames.keys()),
+                    "observation": obs,
+                },
+            )
+            return
+
+        m_events = re.fullmatch(r"/api/runs/([A-Za-z0-9_-]+)/events", path)
+        if m_events:
+            run_id = m_events.group(1)
+            if not _RUN_ID_RE.fullmatch(run_id):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_run_id"})
+                return
+            state = self.manager.get_run(run_id)
+            if state is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "run_not_found"})
+                return
+            self._stream_sse(state)
+            return
+
+        m_frame = re.fullmatch(r"/api/runs/([A-Za-z0-9_-]+)/frame/([a-z]+)", path)
+        if m_frame:
+            run_id, cam = m_frame.group(1), m_frame.group(2)
+            if not _RUN_ID_RE.fullmatch(run_id) or cam not in _VALID_CAMERAS:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_frame_request"})
+                return
+            state = self.manager.get_run(run_id)
+            if state is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "run_not_found"})
+                return
+            seq_param = qs.get("seq")
+            with state.cond:
+                if seq_param:
+                    try:
+                        seq = int(seq_param[0])
+                    except ValueError:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_seq"})
+                        return
+                    png = state.frames.get(seq, {}).get(cam)
+                else:
+                    png = state.latest_frames.get(cam)
+            if png is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "frame_not_found"})
+                return
+            self._send_bytes(HTTPStatus.OK, "image/png", png)
+            return
+
+        self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+
+    def do_POST(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        if parsed.path != "/api/runs":
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+            return
+        try:
+            payload = self._read_json_body()
+            state = self.manager.start_run(payload)
+        except RuntimeError:
+            self._send_json(
+                HTTPStatus.CONFLICT,
+                {
+                    "error": "simulator_busy",
+                    "message": "Симулятор уже выполняет другой эпизод.",
+                },
+            )
+            return
+        except (ValueError, json.JSONDecodeError) as exc:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {
+                    "error": "invalid_request",
+                    "message": str(exc),
+                },
+            )
+            return
+
+        self._send_json(
+            HTTPStatus.ACCEPTED,
+            {
+                "run_id": state.run_id,
+                "events_url": f"/api/runs/{state.run_id}/events",
+                "params": state.params,
+            },
+        )
+
+    def _stream_sse(self, state: DemoRunState) -> None:
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+        idx = 0
+        try:
+            while True:
+                batch: list[dict[str, Any]] = []
+                done_now = False
+                with state.cond:
+                    while idx >= len(state.events) and not state.done:
+                        state.cond.wait(timeout=1.0)
+                    if idx < len(state.events):
+                        batch = state.events[idx:]
+                        idx = len(state.events)
+                    done_now = state.done and idx >= len(state.events)
+
+                for event_idx_offset, event in enumerate(batch):
+                    ev_id = idx - len(batch) + event_idx_offset
+                    ev_type = str(event.get("event_type", "message"))
+                    payload = json.dumps(event, ensure_ascii=False)
+                    chunk = f"id: {ev_id}\nevent: {ev_type}\ndata: {payload}\n\n".encode("utf-8")
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+
+                if not batch and not done_now:
+                    # SSE comment keepalive so browser connection never stalls on slow VLM calls.
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+
+                if done_now:
+                    break
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            return
+
+
+class DemoHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, server_address: tuple[str, int], manager: DemoSessionManager) -> None:
+        self.manager = manager
+        super().__init__(server_address, _DemoHandler)
+
+
+def create_server(
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    *,
+    default_backend: str = "oracle",
+    plugin_factory: Callable[[str, str, int, str], tuple[Any, str, str | None]] | None = None,
+    planner_factory: Callable[[str, str, Any], Any] | None = None,
+) -> DemoHTTPServer:
+    if host not in {"127.0.0.1", "localhost"}:
+        raise ValueError("Demo server must listen strictly on loopback (127.0.0.1)")
+    manager = DemoSessionManager(
+        default_backend=default_backend,
+        plugin_factory=plugin_factory,
+        planner_factory=planner_factory,
+    )
+    return DemoHTTPServer((host, port), manager)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run local SO-101 MuJoCo orchestrator test bench.")
+    parser.add_argument("--host", default="127.0.0.1", help="Loopback bind host (default: 127.0.0.1).")
+    parser.add_argument("--port", type=int, default=8765, help="Port (default: 8765).")
+    parser.add_argument(
+        "--backend",
+        choices=_VALID_BACKENDS,
+        default="oracle",
+        help="Default execution backend (default: oracle).",
+    )
+    args = parser.parse_args(argv)
+    server = create_server(host=args.host, port=args.port, default_backend=args.backend)
+    actual_host, actual_port = server.server_address[:2]
+    print(f"SO-101 Test Bench running at http://{actual_host}:{actual_port} (backend={args.backend})", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

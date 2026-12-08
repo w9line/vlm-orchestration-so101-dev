@@ -30,8 +30,8 @@ def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
     return struct.pack("!I", len(data)) + chunk_type + data + struct.pack("!I", crc)
 
 
-def encode_rgb8_base64_to_png_data_url(rgb_b64: str, width: int, height: int) -> str:
-    """Convert uncompressed rgb8/base64 frame from OracleBackend into a PNG data URL (stdlib only)."""
+def encode_rgb8_base64_to_png_bytes(rgb_b64: str, width: int, height: int) -> bytes:
+    """Convert uncompressed rgb8/base64 frame from OracleBackend into raw PNG bytes (stdlib only)."""
     raw_rgb = base64.b64decode(rgb_b64)
     expected = width * height * 3
     if len(raw_rgb) != expected:
@@ -46,12 +46,17 @@ def encode_rgb8_base64_to_png_data_url(rgb_b64: str, width: int, height: int) ->
 
     ihdr = struct.pack("!IIBBBBB", width, height, 8, 2, 0, 0, 0)  # 8-bit RGB
     idat = zlib.compress(bytes(scanlines), level=6)
-    png_bytes = (
+    return (
         b"\x89PNG\r\n\x1a\n"
         + _png_chunk(b"IHDR", ihdr)
         + _png_chunk(b"IDAT", idat)
         + _png_chunk(b"IEND", b"")
     )
+
+
+def encode_rgb8_base64_to_png_data_url(rgb_b64: str, width: int, height: int) -> str:
+    """Convert uncompressed rgb8/base64 frame from OracleBackend into a PNG data URL (stdlib only)."""
+    png_bytes = encode_rgb8_base64_to_png_bytes(rgb_b64, width, height)
     return "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
 
 
