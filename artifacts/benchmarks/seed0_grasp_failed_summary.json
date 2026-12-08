@@ -1,0 +1,29 @@
+{
+  "fixed": {
+    "total": 1,
+    "passed": 0,
+    "pass_rate": 0.0,
+    "avg_elapsed_ms": 47.0,
+    "p50_elapsed_ms": 47.0,
+    "total_http_requests": 0,
+    "total_cost_rub": 0.0
+  },
+  "deterministic": {
+    "total": 1,
+    "passed": 1,
+    "pass_rate": 1.0,
+    "avg_elapsed_ms": 375.0,
+    "p50_elapsed_ms": 375.0,
+    "total_http_requests": 0,
+    "total_cost_rub": 0.0
+  },
+  "deterministic_roles": {
+    "total": 1,
+    "passed": 1,
+    "pass_rate": 1.0,
+    "avg_elapsed_ms": 375.0,
+    "p50_elapsed_ms": 375.0,
+    "total_http_requests": 0,
+    "total_cost_rub": 0.0
+  }
+}

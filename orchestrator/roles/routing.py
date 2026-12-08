@@ -8,7 +8,6 @@ import urllib.error
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Literal
-from urllib.parse import urlparse
 
 from ..contracts import FrameUnavailableError, PlannerTransportError
 from ..planners.vlm import (
@@ -17,6 +16,7 @@ from ..planners.vlm import (
     TransportFn,
     _default_http_post,
     _extract_json_object,
+    _host_of,
     resolve_profile_defaults,
 )
 from .contracts import (
@@ -40,13 +40,6 @@ _DEFAULT_ROLE_FRAME_MODES: dict[RoleName, FrameMode] = {
     "mission_verify": "none",
     "subtask_verify": "none",
 }
-
-
-def _host_of(url: str) -> str:
-    parsed = urlparse(url.strip())
-    if not parsed.scheme or not parsed.netloc:
-        raise ValueError(f"invalid URL for role route: {url!r}")
-    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
 
 
 def _resolve_profile_defaults(

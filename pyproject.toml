@@ -22,7 +22,7 @@ dev = [
 so101-orchestrator = "orchestrator.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["orchestrator*", "plugins*", "demo*"]
+include = ["orchestrator*", "plugins*", "demo*", "benchmarks*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

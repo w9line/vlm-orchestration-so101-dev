@@ -9,8 +9,9 @@ import struct
 import urllib.error
 import urllib.request
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Literal
+from urllib.parse import urlparse
 
 from ..contracts import Decision, FrameUnavailableError, PlannerTransportError, StepContext
 
@@ -119,6 +120,13 @@ def _extract_json_object(text: str) -> dict[str, Any]:
     return parsed
 
 
+def _host_of(url: str) -> str:
+    parsed = urlparse(url.strip())
+    if not parsed.scheme or not parsed.netloc:
+        raise ValueError(f"invalid URL: {url!r}")
+    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+
+
 def resolve_profile_defaults(
     profile: Literal["routerai", "mtr", "local_qwen"],
 ) -> tuple[str, str, str | None]:
@@ -174,11 +182,12 @@ def resolve_profile_defaults(
 
 @dataclass(frozen=True)
 class VLMConfig:
-    """Configuration for OpenAI-compatible VLM Chat Completions client."""
+    """Configuration for OpenAI-compatible VLM Chat Completions client (hides api_key in repr)."""
 
     base_url: str
     model: str = DEFAULT_MTR_MODEL
-    api_key: str | None = None
+    api_key: str | None = field(default=None, repr=False)
+    auth_mode: Literal["bearer", "none"] = "bearer"
     frame_mode: FrameMode = "none"
     timeout_s: float = 60.0
     temperature: float = 0.0
@@ -187,8 +196,13 @@ class VLMConfig:
     def __post_init__(self) -> None:
         if not self.base_url or not self.base_url.strip():
             raise ValueError("VLM base_url must be nonempty")
+        _host_of(self.base_url)
         if not self.model or not self.model.strip():
             raise ValueError("VLM model must be nonempty")
+        if self.auth_mode not in {"bearer", "none"}:
+            raise ValueError(f"unsupported auth_mode: {self.auth_mode!r}")
+        if self.api_key and self.auth_mode == "none":
+            raise ValueError("cannot combine nonempty api_key with auth_mode='none'")
         if self.frame_mode not in {"none", "front", "wrist"}:
             raise ValueError(f"unsupported frame_mode: {self.frame_mode!r}")
         if self.timeout_s <= 0:
@@ -202,14 +216,37 @@ class VLMConfig:
         base_url: str | None = None,
         model: str | None = None,
         api_key: str | None = None,
+        auth_mode: Literal["bearer", "none"] | None = None,
         frame_mode: FrameMode = "none",
         timeout_s: float = 60.0,
     ) -> "VLMConfig":
         resolved_url, resolved_model, resolved_key = resolve_profile_defaults(profile)
+        target_url = (base_url or resolved_url).strip().rstrip("/")
+        host_changed = base_url is not None and _host_of(target_url) != _host_of(resolved_url)
+        final_auth: Literal["bearer", "none"] = auth_mode or (
+            "none" if (profile == "local_qwen" and not resolved_key and not host_changed) else "bearer"
+        )
+
+        if api_key is not None:
+            final_key = api_key or None
+            if final_key is None and auth_mode is None:
+                raise ValueError("empty explicit api_key requires auth_mode='none'")
+        elif host_changed:
+            if final_auth == "none":
+                final_key = None
+            else:
+                raise ValueError(
+                    f"base_url host changed to {_host_of(target_url)!r}; "
+                    "provide an explicit api_key or set auth_mode='none'"
+                )
+        else:
+            final_key = None if final_auth == "none" else resolved_key
+
         return cls(
-            base_url=(base_url or resolved_url).rstrip("/"),
+            base_url=target_url,
             model=model or resolved_model,
-            api_key=api_key if api_key is not None else resolved_key,
+            api_key=final_key,
+            auth_mode=final_auth,
             frame_mode=frame_mode,
             timeout_s=timeout_s,
         )
@@ -251,7 +288,7 @@ class VLMPlanner:
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
-        if self.config.api_key:
+        if self.config.auth_mode == "bearer" and self.config.api_key:
             headers["Authorization"] = f"Bearer {self.config.api_key}"
         return headers
 

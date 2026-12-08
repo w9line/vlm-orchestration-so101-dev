@@ -17,6 +17,7 @@
 - `orchestrator/planners/` — `DeterministicPlanner` (офлайн/бейзлайн) и `VLMPlanner` (`google/gemini-3.1-flash-lite` через RouterAI + резерв `local_qwen`).
 - `orchestrator/roles/` — контракты 6 ролей VLM (`TaskPlan`, `ToolPlan`, `StepAssessment`, `RecoveryDecision`, `MissionAssessment`, `SubtaskAssessment`), по-ролевая маршрутизация со строгой привязкой ключа к хосту и списанием бюджета до HTTP-запроса (`RoleRoutingConfig`, `VLMRoleClient`) и офлайн `DeterministicRoleDecider`.
 - `orchestrator/workflow.py` — двухконтурный оркестратор для режима `--orchestrator-mode roles` (внешний цикл подзадач `resolve_mission_from_observation` с проверкой порядка и дрейфа выполненных подзадач + внутренний цикл `ToolPlan`/`step_verify`/`recovery`/`subtask_verify` поверх общего `_step_executor.py`).
+- `benchmarks/compare.py` — сравнительный runner на сопоставимых сценах (`fixed`, `deterministic`, `deterministic_roles`, `vlm_single`, `vlm_roles`) с едиными лимитами, инъекцией сбоя и сохранением JSONL/summary.
 - `demo/` — локальный тестовый стенд (`127.0.0.1:8765`, один worker MuJoCo, живые камеры `Front`/`Wrist`, SSE-поток событий, таймлайн восстановления и `FinalReport`).
 
 ## Разнесение зон ответственности (4 участника)

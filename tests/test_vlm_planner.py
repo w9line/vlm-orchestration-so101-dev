@@ -196,3 +196,48 @@ def test_vlm_planner_receives_plan_obs_seq_failure_analysis_and_can_release_fore
     assert recorded_user_jsons[2]["active_plan"]["status"] == "replanned"
     assert len(planner.usage_history) == 4
 
+
+def test_vlm_config_blocks_cross_host_key_inheritance_and_hides_api_key_in_repr(monkeypatch) -> None:
+    import pytest
+    from orchestrator import cli
+
+    router_secret = "mtr_single_secret_98765"
+    for var in ("MTR_BASE_URL", "MTR_MODEL", "ROUTERAI_BASE_URL", "ROUTERAI_MODEL", "ROUTERAI_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("MTR_API_KEY", router_secret)
+
+    cfg = VLMConfig.from_env(profile="routerai")
+    assert cfg.api_key == router_secret
+    assert router_secret not in repr(cfg)
+    assert router_secret not in str(cfg)
+
+    # Overriding --vlm-base-url to another host must NOT silently inherit MTR_API_KEY.
+    with pytest.raises(ValueError, match="host changed"):
+        VLMConfig.from_env(profile="routerai", base_url="http://127.0.0.1:8080/v1")
+
+    with pytest.raises(ValueError, match="host changed"):
+        cli.main(
+            [
+                "--instruction",
+                "Move red_cube_01 to left",
+                "--backend",
+                "mock",
+                "--planner",
+                "vlm",
+                "--vlm-base-url",
+                "https://other-host.example/v1",
+            ]
+        )
+
+    # Explicit no-auth mode clears key cleanly and sends no Authorization header.
+    anon = VLMConfig.from_env(profile="routerai", base_url="http://127.0.0.1:8080/v1", auth_mode="none")
+    assert anon.api_key is None
+    assert anon.auth_mode == "none"
+    assert "Authorization" not in VLMPlanner(anon)._headers()
+
+    # Explicit host key binds cleanly without inheriting RouterAI's key.
+    other = VLMConfig.from_env(profile="routerai", base_url="https://other-host.example/v1", api_key="other-host-key")
+    assert other.api_key == "other-host-key"
+    assert "other-host-key" not in repr(other)
+
+

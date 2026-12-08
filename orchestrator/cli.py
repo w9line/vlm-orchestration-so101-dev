@@ -69,6 +69,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--vlm-base-url", default=None, help="Override VLM Chat Completions base URL.")
     parser.add_argument("--vlm-model", default=None, help="Override VLM model ID.")
+    parser.add_argument("--vlm-api-key-env", default=None, help="Optional env var name holding key for custom --vlm-base-url.")
+    parser.add_argument("--vlm-no-auth", action="store_true", help="Explicitly disable Bearer auth header for custom/local VLM endpoints.")
     parser.add_argument(
         "--vlm-frame-mode",
         choices=("none", "front", "wrist"),
@@ -218,10 +220,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return 2
 
             if args.planner == "vlm":
+                import os
+
+                explicit_key = None
+                if args.vlm_api_key_env:
+                    explicit_key = os.getenv(args.vlm_api_key_env)
+                    if not explicit_key and not args.vlm_no_auth:
+                        raise ValueError(f"Env var {args.vlm_api_key_env!r} is missing or empty")
+
                 vlm_cfg = VLMConfig.from_env(
                     profile=args.vlm_profile,
                     base_url=args.vlm_base_url,
                     model=args.vlm_model,
+                    api_key=explicit_key,
+                    auth_mode="none" if args.vlm_no_auth else None,
                     frame_mode=args.vlm_frame_mode,
                     timeout_s=args.vlm_timeout_s,
                 )

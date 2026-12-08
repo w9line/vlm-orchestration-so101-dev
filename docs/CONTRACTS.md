@@ -64,7 +64,7 @@
 - Итоговое событие и `RunResult.final_report` содержат структурированный отчёт (`FinalReport`: `status`, `headline`, `explanation`, `steps_taken`, `recovery_events`, `final_reason`).
 
 ## 7. VLM-планировщик (`orchestrator/planners/vlm.py`)
-- **Основной профиль VLM (`routerai` / `mtr`):** `google/gemini-3.1-flash-lite` через RouterAI (`https://routerai.ru/api/v1`), ключ в локальной переменной `MTR_API_KEY` (или `ROUTERAI_API_KEY`).
+- **Основной профиль VLM (`routerai` / `mtr`):** `google/gemini-3.1-flash-lite` через RouterAI (`https://routerai.ru/api/v1`), ключ в локальной переменной `MTR_API_KEY` (или `ROUTERAI_API_KEY`). Переопределение `--vlm-base-url` на другой хост не наследует ключ RouterAI (требуется явный `api_key` / `--vlm-api-key-env` либо `auth_mode="none"` / `--vlm-no-auth`), а `api_key` скрыт из `repr(VLMConfig)`.
 - **Резервный профиль (`local_qwen`):** `qwen4-35b-a3b-uncensored` на `http://127.0.0.1:8080/v1`.
 - Передаёт `goal_instruction`, `goal_predicate`, `obs_seq`, `scene_state`, `active_plan`, `last_step`, `failure_analysis`, `budgets`, `allowed_tools` и (при `frame_mode="front"|"wrist"`) PNG-кадр в виде `data:image/png;base64,...`.
 

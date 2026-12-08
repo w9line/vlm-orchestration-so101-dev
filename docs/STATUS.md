@@ -34,6 +34,10 @@
   - **Штатный перенос (`live_vlm_roles_seed0_nominal.jsonl`):** `goal_satisfied=True`, `6` HTTP-запросов (`0` repair, `recovery` не вызывалась), `step_verify` с PNG `front` (`2/2`), `22.83 s`, `6792` токенов, `0.2345 ₽`.
   - **Два упорядоченных кубика (`live_vlm_roles_seed0_ordered_two_cubes.jsonl`):** `red_cube_01 -> left`, затем `yellow_cube_01 -> right`, `goal_satisfied=True`, `10` HTTP-запросов (`0` repair), `step_verify` с PNG `front` (`4/4`), `62.88 s`, `12586` токенов, `0.4081 ₽`.
   - **Восстановление `GRASP_FAILED` (`live_vlm_roles_seed0_grasp_recovery.jsonl`):** `goal_satisfied=True`, `9` HTTP-запросов (`0` repair, `step_verify(failed)` → `recovery` → `tool_plan v2` на `obs_seq=2` → `pick` → `place`), `step_verify` с PNG `front` (`3/3`), `22.25 s`, `10586` токенов, `0.3404 ₽`.
+- [x] **Фикс `single` + инфраструктура сравнения `benchmarks/compare.py`:**
+  - Закрыто наследование ключа RouterAI при смене хоста через `--vlm-base-url` / `VLMConfig.from_env` (`auth_mode="none"` / `--vlm-no-auth` / `--vlm-api-key-env`), ключ скрыт из `repr(VLMConfig)`.
+  - Добавлен сопоставимый runner `benchmarks/compare.py` (`fixed`, `deterministic`, `deterministic_roles`, `vlm_single`, `vlm_roles`) с едиными лимитами, инъекцией сбоев, JSONL и агрегированной сводкой; на `seed=0` (`grasp_failed`, offline MuJoCo): `fixed` `0/1`, `deterministic` `1/1`, `deterministic_roles` `1/1` (`artifacts/benchmarks/seed0_grasp_failed_compare.jsonl`).
+  - Платная серия 10 seed (`≥8/10`) ожидает согласования списка 10 seed, единого источника сбоя и лимитов с Ваней и Владом.
 
 ## Известные ограничения
 1. **Проходимость разных кубиков в `so101-oracle-backend@234b140`:** в ходе проверки `seeds 0..4` подтверждено, что `blue_cube_01` на `seeds 0..3` даёт `TARGET_UNREACHABLE`/`GRASP_FAILED`, а `green_cube_01` на `seed=0` даёт `GRASP_FAILED` + `OBJECT_LOST` на `place` (исчерпывая `max_pick_attempts=2`). Эти ограничения физики бэкенда фиксируются честно и не маскируются оркестратором.
