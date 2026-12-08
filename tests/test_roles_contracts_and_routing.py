@@ -606,3 +606,107 @@ def test_profile_routing_blocks_mixed_mtr_and_routerai_env_vars(
     assert mtr_cfg.for_role("decompose").api_key == "mtr-only-secret"
 
 
+def test_role_validation_diagnostics_record_attempt_field_code_and_finish_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ROUTERAI_API_KEY", "test-key")
+    cfg = RoleRoutingConfig.from_env(profile="routerai").with_override("step_verify", frame_mode="none")
+    responses = iter(
+        [
+            # Attempt 1: schema violation (evidence item exceeds 240 chars) with finish_reason='stop'
+            {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "status": "passed",
+                                    "reason_code": "pick_confirmed",
+                                    "evidence": ["x" * 250],
+                                    "state_matches_expected": True,
+                                }
+                            )
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120},
+            },
+            # Attempt 2: valid repair with finish_reason='stop'
+            {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "status": "passed",
+                                    "reason_code": "pick_confirmed",
+                                    "evidence": ["cube_held_in_gripper"],
+                                    "state_matches_expected": True,
+                                }
+                            )
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 110, "completion_tokens": 25, "total_tokens": 135},
+            },
+        ]
+    )
+    client = VLMRoleClient(cfg, transport=lambda *_args: next(responses), max_format_repairs=1)
+    res = client.decide(
+        "step_verify",
+        RoleRequest(
+            role="step_verify",
+            payload={"state_before": _sample_scene(), "state_after": _sample_scene(held_object_id="red_cube_01", gripper="holding")},
+        ),
+    )
+    assert res.format_repairs == 1
+    assert res.attempts_made == 2
+    assert len(res.attempt_diagnostics) == 2
+    assert res.attempt_diagnostics[0] == {
+        "attempt": 1,
+        "status": "invalid_output",
+        "finish_reason": "stop",
+        "error_code": "max_length_exceeded",
+        "schema_field": "StepAssessment.evidence[]",
+    }
+    assert res.attempt_diagnostics[1] == {
+        "attempt": 2,
+        "status": "ok",
+        "finish_reason": "stop",
+        "error_code": None,
+        "schema_field": None,
+    }
+    assert client.call_history[0]["error_code"] == "max_length_exceeded"
+    assert client.call_history[0]["schema_field"] == "StepAssessment.evidence[]"
+    assert client.call_history[0]["finish_reason"] == "stop"
+
+    # Exhausted attempts with truncated response (finish_reason='length'): preserves safe diagnostics & hides raw text.
+    raw_secret_snippet = "UNTRUSTED_RAW_PROMPT_TOKEN_12345"
+    trunc_client = VLMRoleClient(
+        cfg,
+        transport=lambda *_args: {
+            "choices": [
+                {
+                    "finish_reason": "length",
+                    "message": {"content": '{"status":"passed","evidence":["' + raw_secret_snippet},
+                }
+            ]
+        },
+        max_format_repairs=1,
+    )
+    with pytest.raises(RoleValidationError) as exc_info:
+        trunc_client.decide(
+            "step_verify",
+            RoleRequest(role="step_verify", payload={"state_before": _sample_scene(), "state_after": _sample_scene()}),
+        )
+    err = exc_info.value
+    assert err.error_code == "json_decode_error"
+    assert err.schema_field is None
+    assert len(err.attempt_diagnostics) == 2
+    assert all(d["finish_reason"] == "length" and d["error_code"] == "json_decode_error" for d in err.attempt_diagnostics)
+    assert [d["attempt"] for d in err.attempt_diagnostics] == [1, 2]
+    assert raw_secret_snippet not in json.dumps(err.attempt_diagnostics)
+
+

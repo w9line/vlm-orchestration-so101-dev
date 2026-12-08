@@ -25,6 +25,7 @@ from .contracts import (
     RoleRequest,
     RoleResult,
     RoleValidationError,
+    classify_role_validation_failure,
     parse_role_output,
 )
 from .prompts import build_role_messages
@@ -338,6 +339,7 @@ class VLMRoleClient:
         total_latency_ms = 0.0
         merged_usage: dict[str, Any] | None = None
         last_exc: Exception | None = None
+        attempt_diagnostics: list[dict[str, Any]] = []
         start_mono = time.monotonic()
 
         for attempt in range(allowed_attempts):
@@ -371,6 +373,9 @@ class VLMRoleClient:
                 "frame_attached": frame_attached,
                 "frame_camera": frame_camera,
                 "status": "pending",
+                "finish_reason": None,
+                "error_code": None,
+                "schema_field": None,
                 "latency_ms": 0.0,
                 "usage": None,
             }
@@ -398,44 +403,113 @@ class VLMRoleClient:
             attempt_entry["usage"] = dict(step_usage) if step_usage is not None else None
             merged_usage = _merge_usage(merged_usage, step_usage)
 
+            finish_reason: str | None = None
             try:
                 choices = response.get("choices")
                 if not isinstance(choices, list) or not choices:
-                    raise RoleValidationError(role, "INVALID_ROLE_OUTPUT", "VLM response missing choices")
+                    raise RoleValidationError(
+                        role,
+                        "INVALID_ROLE_OUTPUT",
+                        "VLM response missing choices",
+                        error_code="missing_choices",
+                        schema_field="choices",
+                    )
                 first_choice = choices[0]
                 if not isinstance(first_choice, dict):
-                    raise RoleValidationError(role, "INVALID_ROLE_OUTPUT", "VLM response choices[0] must be an object")
+                    raise RoleValidationError(
+                        role,
+                        "INVALID_ROLE_OUTPUT",
+                        "VLM response choices[0] must be an object",
+                        error_code="non_object_choice",
+                        schema_field="choices[0]",
+                    )
+                raw_fr = first_choice.get("finish_reason")
+                if isinstance(raw_fr, str) and raw_fr.strip():
+                    finish_reason = raw_fr.strip()[:64]
+                    attempt_entry["finish_reason"] = finish_reason
                 msg = first_choice.get("message")
                 if not isinstance(msg, dict):
-                    raise RoleValidationError(role, "INVALID_ROLE_OUTPUT", "VLM response choice.message must be an object")
+                    raise RoleValidationError(
+                        role,
+                        "INVALID_ROLE_OUTPUT",
+                        "VLM response choice.message must be an object",
+                        error_code="invalid_message",
+                        schema_field="choices[0].message",
+                    )
                 content = msg.get("content", "")
                 if isinstance(content, list):
                     text_parts = []
                     for part in content:
                         if not isinstance(part, dict):
-                            raise RoleValidationError(role, "INVALID_ROLE_OUTPUT", "VLM content part must be an object")
+                            raise RoleValidationError(
+                                role,
+                                "INVALID_ROLE_OUTPUT",
+                                "VLM content part must be an object",
+                                error_code="invalid_content_part",
+                                schema_field="choices[0].message.content",
+                            )
                         if part.get("type") == "text":
                             txt = part.get("text")
                             if not isinstance(txt, str):
-                                raise RoleValidationError(role, "INVALID_ROLE_OUTPUT", "VLM text content must be string")
+                                raise RoleValidationError(
+                                    role,
+                                    "INVALID_ROLE_OUTPUT",
+                                    "VLM text content must be string",
+                                    error_code="non_string_text_part",
+                                    schema_field="choices[0].message.content.text",
+                                )
                             text_parts.append(txt)
                     content = "".join(text_parts)
                 if not isinstance(content, str) or not content.strip():
-                    raise RoleValidationError(role, "INVALID_ROLE_OUTPUT", "VLM response content is empty or non-string")
+                    raise RoleValidationError(
+                        role,
+                        "INVALID_ROLE_OUTPUT",
+                        "VLM response content is empty or non-string",
+                        error_code="empty_content",
+                        schema_field="choices[0].message.content",
+                    )
                 raw_obj = _extract_json_object(content)
                 parsed = parse_role_output(role, raw_obj)
             except (ValueError, json.JSONDecodeError, RoleValidationError) as exc:
                 last_exc = exc
+                err_code, schema_field = classify_role_validation_failure(exc)
                 attempt_entry["status"] = "invalid_output"
+                attempt_entry["finish_reason"] = finish_reason
+                attempt_entry["error_code"] = err_code
+                attempt_entry["schema_field"] = schema_field
+                attempt_diagnostics.append(
+                    {
+                        "attempt": attempt + 1,
+                        "status": "invalid_output",
+                        "finish_reason": finish_reason,
+                        "error_code": err_code,
+                        "schema_field": schema_field,
+                    }
+                )
                 if attempt + 1 < allowed_attempts:
                     repairs += 1
                     req = replace(req, format_repair_error=str(exc))
                     continue
-                if isinstance(exc, RoleValidationError):
-                    raise
-                raise RoleValidationError(role, "INVALID_ROLE_OUTPUT", str(exc)) from exc
+                raise RoleValidationError(
+                    role,
+                    "INVALID_ROLE_OUTPUT",
+                    str(exc),
+                    error_code=err_code,
+                    schema_field=schema_field,
+                    attempt_diagnostics=tuple(attempt_diagnostics),
+                ) from exc
 
             attempt_entry["status"] = "ok"
+            attempt_entry["finish_reason"] = finish_reason
+            attempt_diagnostics.append(
+                {
+                    "attempt": attempt + 1,
+                    "status": "ok",
+                    "finish_reason": finish_reason,
+                    "error_code": None,
+                    "schema_field": None,
+                }
+            )
             return RoleResult(
                 role=role,
                 model=route.model,
@@ -447,6 +521,7 @@ class VLMRoleClient:
                 raw_valid=True,
                 frame_attached=frame_attached,
                 frame_camera=frame_camera,
+                attempt_diagnostics=tuple(attempt_diagnostics),
             )
 
         assert last_exc is not None  # pragma: no cover

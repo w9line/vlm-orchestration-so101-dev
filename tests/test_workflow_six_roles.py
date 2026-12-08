@@ -384,3 +384,71 @@ def test_cli_roles_mode_mock_runs_cleanly(tmp_path: Path) -> None:
     )
     assert code == 0
     assert trace.exists()
+
+
+def test_workflow_emits_safe_diagnostics_to_trace_on_step_verify_format_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from orchestrator.roles import RoleRoutingConfig, VLMRoleClient
+
+    plugin = MockOraclePlugin(seed=0, enable_release=True)
+    monkeypatch.setenv("ROUTERAI_API_KEY", "test-key")
+    cfg = RoleRoutingConfig.from_env(profile="routerai").with_override("step_verify", frame_mode="none")
+    raw_leak = "RAW_LEAK_MARKER_SHOULD_NOT_APPEAR"
+
+    def _transport(_url: str, payload: dict[str, Any], _headers: dict[str, str], _timeout: float) -> dict[str, Any]:
+        sys_prompt = payload["messages"][0]["content"]
+        if sys_prompt.startswith("Role 1:"):
+            out: Any = {
+                "status": "ok",
+                "task_plan_version": 1,
+                "subtasks": [
+                    {
+                        "subtask_id": "s1",
+                        "instruction": "Move red_cube_01 to left",
+                        "target_object": "red_cube_01",
+                        "destination": {"kind": "region", "region": "left"},
+                    }
+                ],
+                "reason": "single_transfer",
+            }
+            fr = "stop"
+        elif sys_prompt.startswith("Role 2:"):
+            out = {
+                "status": "ok",
+                "subtask_id": "s1",
+                "tool_plan_version": 1,
+                "base_obs_seq": 1,
+                "steps": [
+                    {"tool": "pick", "arguments": {"target": "red_cube_01"}, "expected_postcondition": "holding_target"},
+                    {"tool": "place", "arguments": {"destination": {"kind": "region", "region": "left"}}, "expected_postcondition": "object_in_region_released"},
+                ],
+                "reason": "pick_and_place",
+            }
+            fr = "stop"
+        else:
+            # Force Role 3 (step_verify) to fail twice with truncated output (finish_reason='length').
+            return {
+                "choices": [{"finish_reason": "length", "message": {"content": '{"status":"passed","evidence":["' + raw_leak}}]
+            }
+        return {"choices": [{"finish_reason": fr, "message": {"content": json.dumps(out)}}]}
+
+    decider = VLMRoleClient(cfg, transport=_transport, max_format_repairs=1)
+    trace = tmp_path / "failed_step_verify_trace.jsonl"
+    res = run_workflow("Move red_cube_01 to left", decider, plugin, trace_path=trace)
+    assert res.success is False
+    assert res.reason == "invalid_role_output"
+
+    raw_text = trace.read_text(encoding="utf-8")
+    assert raw_leak not in raw_text
+    events = [json.loads(line) for line in raw_text.splitlines() if line.strip()]
+    failed_roles = [e for e in events if e["event_type"] == "role_decision" and e.get("status") == "failed"]
+    assert len(failed_roles) == 1
+    ev = failed_roles[0]
+    assert ev["role"] == "step_verify"
+    assert ev["reason"] == "invalid_role_output"
+    assert ev["error_code"] == "json_decode_error"
+    assert ev["attempts_made"] == 2
+    assert ev["format_repairs"] == 1
+    assert [d["attempt"] for d in ev["attempt_diagnostics"]] == [1, 2]
+    assert all(d["finish_reason"] == "length" for d in ev["attempt_diagnostics"])

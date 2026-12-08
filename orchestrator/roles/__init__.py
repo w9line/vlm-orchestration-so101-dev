@@ -18,6 +18,7 @@ from .contracts import (
     TaskPlan,
     ToolPlan,
     WorkflowLimits,
+    classify_role_validation_failure,
     parse_role_output,
 )
 from .deterministic import DeterministicRoleDecider
@@ -47,5 +48,6 @@ __all__ = [
     "VLMRoleClient",
     "WorkflowLimits",
     "build_role_messages",
+    "classify_role_validation_failure",
     "parse_role_output",
 ]

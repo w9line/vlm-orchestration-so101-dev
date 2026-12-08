@@ -1,0 +1,58 @@
+{
+  "google/gemini-3.1-flash-lite": {
+    "total_cases": 5,
+    "first_attempt_valid": 4,
+    "first_attempt_valid_rate": 0.8,
+    "repaired_valid": 5,
+    "repaired_valid_rate": 1.0,
+    "assessment_correct": 5,
+    "assessment_accuracy": 1.0,
+    "format_repair_count": 1,
+    "invalid_output_count": 0,
+    "avg_latency_ms": 5200.0,
+    "p50_latency_ms": 4266.0,
+    "total_http_requests": 6,
+    "total_cost_rub": 0.371564,
+    "cost_known": true,
+    "reported_cost_rub": 0.371564,
+    "unknown_cost_episodes": 0,
+    "failure_diagnostics": [
+      {
+        "case_id": "seed5_holding_after_retry_pick",
+        "attempt": 1,
+        "status": "invalid_output",
+        "finish_reason": "stop",
+        "error_code": "max_length_exceeded",
+        "schema_field": "StepAssessment.evidence[]"
+      }
+    ]
+  },
+  "google/gemini-3.8-flash": {
+    "total_cases": 5,
+    "first_attempt_valid": 3,
+    "first_attempt_valid_rate": 0.6,
+    "repaired_valid": 4,
+    "repaired_valid_rate": 0.8,
+    "assessment_correct": 4,
+    "assessment_accuracy": 0.8,
+    "format_repair_count": 1,
+    "invalid_output_count": 1,
+    "avg_latency_ms": 8190.6,
+    "p50_latency_ms": 7453.0,
+    "total_http_requests": 6,
+    "total_cost_rub": null,
+    "cost_known": false,
+    "reported_cost_rub": 1.510229,
+    "unknown_cost_episodes": 1,
+    "failure_diagnostics": [
+      {
+        "case_id": "seed5_holding_after_retry_pick",
+        "attempt": 1,
+        "status": "invalid_output",
+        "finish_reason": "stop",
+        "error_code": "max_length_exceeded",
+        "schema_field": "StepAssessment.evidence[]"
+      }
+    ]
+  }
+}

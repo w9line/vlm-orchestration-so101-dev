@@ -41,7 +41,7 @@ ROLE_SYSTEM_PROMPTS: dict[RoleName, str] = {
         "Rules:\n"
         "- Compare executed_call, plugin_result, state_before, state_after, and any attached camera image.\n"
         "- If plugin_result failed OR state_after contradicts expected_postcondition, NEVER return status='passed'.\n"
-        "- When camera frame is attached, state visual evidence separately from oracle telemetry."
+        "- Keep each evidence item concise (1..4 short strings, <= 120 chars each); when camera frame is attached, state visual evidence in a short item separate from telemetry."
     ),
     "recovery": (
         "Role 4: Bounded Failure Recovery Advisor for SO-101.\n"

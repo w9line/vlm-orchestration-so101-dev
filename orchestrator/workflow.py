@@ -351,7 +351,35 @@ def run_workflow(
         except RoleValidationError as exc:
             if hook_debits_in_call == 0 and exc.code != "ROLE_CALL_BUDGET_EXHAUSTED":
                 state.role_calls_used += 1
-            return None, "role_call_budget_exhausted" if exc.code == "ROLE_CALL_BUDGET_EXHAUSTED" else "invalid_role_output"
+            if exc.code == "ROLE_CALL_BUDGET_EXHAUSTED":
+                return None, "role_call_budget_exhausted"
+            diag_list = [dict(d) for d in exc.attempt_diagnostics]
+            model_name = (
+                decider.routing.for_role(role).model
+                if isinstance(decider, VLMRoleClient)
+                else getattr(decider, "mode", "unknown")
+            )
+            _emit(
+                {
+                    **_base_event("role_decision", state.actions_executed),
+                    "role": role,
+                    "status": "failed",
+                    "reason": "invalid_role_output",
+                    "model": sanitize_code(model_name, "unknown"),
+                    "subtask_id": subtask_id,
+                    "canonical_goal_key": list(goal_key) if goal_key else None,
+                    "task_plan_version": state.task_plan_version,
+                    "tool_plan_version": state.tool_plan_version,
+                    "obs_seq": state.obs_seq,
+                    "attempts_made": len(diag_list) if diag_list else max(1, hook_debits_in_call),
+                    "format_repairs": max(0, len(diag_list) - 1),
+                    "error_code": exc.error_code,
+                    "schema_field": exc.schema_field,
+                    "attempt_diagnostics": diag_list,
+                    "output": None,
+                }
+            )
+            return None, "invalid_role_output"
         except Exception:  # noqa: BLE001
             if hook_debits_in_call == 0:
                 state.role_calls_used += 1
@@ -376,6 +404,7 @@ def run_workflow(
                 "frame_attached": res.frame_attached,
                 "frame_camera": res.frame_camera,
                 "usage": res.usage,
+                "attempt_diagnostics": [dict(d) for d in res.attempt_diagnostics],
                 "output": res.parsed.to_dict(),
             }
         )

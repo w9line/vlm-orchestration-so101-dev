@@ -1,0 +1,26 @@
+{
+  "vlm_roles": {
+    "total": 1,
+    "scheduled": 1,
+    "passed": 1,
+    "pass_rate": 1.0,
+    "faults_triggered": 1,
+    "passed_after_target_fault": 1,
+    "non_network_episodes": 1,
+    "passed_after_target_fault_excluding_network_rate": 1.0,
+    "no_target_fault_episodes": 0,
+    "natural_fault_episodes": 0,
+    "technical_retries": 0,
+    "network_failures": 0,
+    "timeout_failures": 0,
+    "model_failures": 0,
+    "physical_failures": 0,
+    "avg_elapsed_ms": 23375.0,
+    "p50_elapsed_ms": 23375.0,
+    "total_http_requests": 9,
+    "total_cost_rub": 0.305144,
+    "cost_known": true,
+    "reported_cost_rub": 0.305144,
+    "unknown_cost_episodes": 0
+  }
+}

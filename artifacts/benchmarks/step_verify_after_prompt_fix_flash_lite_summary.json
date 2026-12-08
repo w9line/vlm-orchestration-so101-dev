@@ -1,0 +1,21 @@
+{
+  "google/gemini-3.1-flash-lite": {
+    "total_cases": 5,
+    "first_attempt_valid": 5,
+    "first_attempt_valid_rate": 1.0,
+    "repaired_valid": 5,
+    "repaired_valid_rate": 1.0,
+    "assessment_correct": 5,
+    "assessment_accuracy": 1.0,
+    "format_repair_count": 0,
+    "invalid_output_count": 0,
+    "avg_latency_ms": 4796.8,
+    "p50_latency_ms": 3625.0,
+    "total_http_requests": 5,
+    "total_cost_rub": 0.297783,
+    "cost_known": true,
+    "reported_cost_rub": 0.297783,
+    "unknown_cost_episodes": 0,
+    "failure_diagnostics": []
+  }
+}

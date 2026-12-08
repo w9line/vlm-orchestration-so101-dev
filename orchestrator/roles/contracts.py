@@ -1,6 +1,7 @@
 """Strict typed contracts and schema parsers for the six-role VLM orchestrator architecture."""
 from __future__ import annotations
 
+import json
 import math
 import re
 from dataclasses import asdict, dataclass, field
@@ -39,11 +40,60 @@ _ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 class RoleValidationError(ValueError):
     """Raised when a role response violates its strict output contract."""
 
-    def __init__(self, role: RoleName, code: str, message: str) -> None:
+    def __init__(
+        self,
+        role: RoleName,
+        code: str,
+        message: str,
+        *,
+        error_code: str | None = None,
+        schema_field: str | None = None,
+        attempt_diagnostics: tuple[dict[str, Any], ...] = (),
+    ) -> None:
         super().__init__(message)
         self.role = role
         self.code = code
         self.message = message
+        self.error_code = error_code
+        self.schema_field = schema_field
+        self.attempt_diagnostics = tuple(dict(item) for item in attempt_diagnostics)
+
+
+_FIELD_PREFIX_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_.\[\]]*)\s+")
+
+
+def classify_role_validation_failure(exc: Exception) -> tuple[str, str | None]:
+    """Map a role parse/schema exception to safe `(error_code, schema_field)` without raw VLM text."""
+    if isinstance(exc, RoleValidationError) and exc.error_code:
+        return exc.error_code, exc.schema_field
+    if isinstance(exc, json.JSONDecodeError):
+        return "json_decode_error", None
+
+    msg = str(exc)
+    if "No JSON object found" in msg:
+        return "json_not_found", None
+
+    match = _FIELD_PREFIX_RE.match(msg)
+    field_name = match.group(1) if match else None
+    if "must contain exact keys" in msg:
+        return "invalid_keys", field_name
+    if "exceeds max length" in msg:
+        return "max_length_exceeded", field_name
+    if "must be snake_case" in msg:
+        return "invalid_code_format", field_name
+    if "must be a JSON object" in msg:
+        return "non_object_json", field_name
+    if "must be a nonempty string" in msg:
+        return "invalid_nonempty_string", field_name
+    if "must be a list" in msg:
+        return "invalid_list", field_name
+    if "must be a boolean" in msg:
+        return "invalid_boolean", field_name
+    if "must be an integer" in msg or "must be >=" in msg:
+        return "invalid_integer", field_name
+    if "must be" in msg:
+        return "invalid_enum_or_value", field_name
+    return "schema_validation_error", field_name
 
 
 def _require_exact_keys(raw: Any, expected: set[str], label: str) -> dict[str, Any]:
@@ -292,7 +342,7 @@ class StepAssessment:
         raw_ev = obj["evidence"]
         if not isinstance(raw_ev, list) or not (1 <= len(raw_ev) <= 8):
             raise ValueError("StepAssessment.evidence must be a list of 1..8 strings")
-        evidence = tuple(_require_nonempty_str(item, "StepAssessment.evidence[]", max_len=160) for item in raw_ev)
+        evidence = tuple(_require_nonempty_str(item, "StepAssessment.evidence[]", max_len=240) for item in raw_ev)
         if not isinstance(obj["state_matches_expected"], bool):
             raise ValueError("StepAssessment.state_matches_expected must be a boolean")
         return cls(
@@ -468,6 +518,7 @@ class RoleResult:
     raw_valid: bool = True
     frame_attached: bool = False
     frame_camera: str | None = None
+    attempt_diagnostics: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -481,6 +532,7 @@ class RoleResult:
             "raw_valid": self.raw_valid,
             "frame_attached": self.frame_attached,
             "frame_camera": self.frame_camera,
+            "attempt_diagnostics": [dict(d) for d in self.attempt_diagnostics],
         }
 
 
