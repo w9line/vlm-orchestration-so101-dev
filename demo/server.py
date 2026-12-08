@@ -34,14 +34,16 @@ _VALID_FAULT_MODES = ("none", "grasp_failed", "object_lost")
 _VALID_FRAME_MODES = ("none", "front", "wrist")
 _VALID_BACKENDS = ("oracle", "mock")
 _MAX_BODY_BYTES = 64 * 1024
-_MAX_KEPT_RUNS = 24
+_MAX_KEPT_RUNS = 4
+_MAX_FRAMES_PER_RUN = 500
+_MUJOCO_CONTROL_HZ = 30.0
 
 
 def _vlm_key_configured() -> bool:
     return bool(os.getenv("MTR_API_KEY") or os.getenv("ROUTERAI_API_KEY"))
 
 
-def _frame_output_to_png(output: Any) -> bytes | None:
+def _frame_output_to_png(output: Any, *, compress_level: int = 6) -> bytes | None:
     if not isinstance(output, dict):
         return None
     if output.get("encoding") != "rgb8/base64":
@@ -53,10 +55,15 @@ def _frame_output_to_png(output: Any) -> bytes | None:
         return None
     if width <= 0 or height <= 0:
         return None
-    return encode_rgb8_base64_to_png_bytes(data_b64, width, height)
+    return encode_rgb8_base64_to_png_bytes(
+        data_b64,
+        width,
+        height,
+        compress_level=compress_level,
+    )
 
 
-def _capture_cameras(plugin: Any) -> dict[str, bytes]:
+def _capture_cameras(plugin: Any, *, compress_level: int = 6) -> dict[str, bytes]:
     frames: dict[str, bytes] = {}
     for cam in _VALID_CAMERAS:
         try:
@@ -64,7 +71,7 @@ def _capture_cameras(plugin: Any) -> dict[str, bytes]:
         except Exception:  # noqa: BLE001
             continue
         if res.success:
-            png = _frame_output_to_png(res.output)
+            png = _frame_output_to_png(res.output, compress_level=compress_level)
             if png is not None:
                 frames[cam] = png
     return frames
@@ -140,8 +147,9 @@ class DemoRunState:
         with self.cond:
             self.frame_seq += 1
             seq = self.frame_seq
-            self.frames[seq] = dict(captured)
             self.latest_frames.update(captured)
+            if seq < _MAX_FRAMES_PER_RUN:
+                self.frames[seq] = dict(captured)
             return seq
 
     def append_event(self, event: dict[str, Any]) -> None:
@@ -153,6 +161,73 @@ class DemoRunState:
         with self.cond:
             self.done = True
             self.cond.notify_all()
+
+
+class _RealtimeClockHelper:
+    """Thread-local pacing & live-frame tap for interactive OracleBackend visualization."""
+
+    def __init__(self, plugin: Any, state: DemoRunState, playback_speed: float) -> None:
+        self.state = state
+        self.speed = playback_speed
+        self.step_num = 0
+        self.tool_name: str | None = None
+        self._tick_count = 0
+        self._wall_anchor: float | None = None
+
+        inner = getattr(plugin, "_inner", plugin)
+        backend_obj = getattr(inner, "_backend", None)
+        controller = getattr(backend_obj, "_controller", None)
+        self._inner = inner
+        self._backend_obj = backend_obj
+        self._controller = controller
+        self._orig_step = getattr(controller, "step_joint_target", None) if controller is not None else None
+
+        if playback_speed > 0 and self._controller is not None and callable(self._orig_step):
+            render_every = 3 if playback_speed <= 1.5 else 6  # ~10 FPS real-time video
+            dt_wall_per_tick = (1.0 / _MUJOCO_CONTROL_HZ) / playback_speed
+
+            def _paced_step(target_deg: Any) -> None:
+                if self._wall_anchor is None:
+                    self._wall_anchor = time.perf_counter()
+                self._orig_step(target_deg)
+                self._tick_count += 1
+
+                if self._tick_count % render_every == 0:
+                    world = self._backend_obj._env._ensure_world()
+                    sim_t = round(float(world.data.time), 2)
+                    captured = _capture_cameras(self._inner, compress_level=1)
+                    fseq = self.state.record_frames(captured)
+                    if fseq is not None:
+                        self.state.append_event(
+                            {
+                                "run_id": self.state.run_id,
+                                "event_type": "live_frame",
+                                "frame_seq": fseq,
+                                "sim_time_s": sim_t,
+                                "step": self.step_num,
+                                "tool": self.tool_name,
+                                "cameras": sorted(captured.keys()),
+                            }
+                        )
+
+                target_wall = self._wall_anchor + self._tick_count * dt_wall_per_tick
+                now = time.perf_counter()
+                if target_wall > now:
+                    time.sleep(target_wall - now)
+                elif now - target_wall > 0.3:
+                    self._wall_anchor = now - self._tick_count * dt_wall_per_tick
+
+            self._controller.step_joint_target = _paced_step
+
+    def reset_segment(self, step_num: int, tool_name: str | None) -> None:
+        self.step_num = step_num
+        self.tool_name = tool_name
+        self._tick_count = 0
+        self._wall_anchor = None
+
+    def restore(self) -> None:
+        if self._controller is not None and callable(self._orig_step):
+            self._controller.step_joint_target = self._orig_step
 
 
 class DemoSessionManager:
@@ -211,7 +286,7 @@ class DemoSessionManager:
             try:
                 obs_res = plugin.invoke_tool("observe", {})
                 obs_compact = _compact_scene_state(obs_res.output if obs_res.success else None)
-                frames = _capture_cameras(plugin)
+                frames = _capture_cameras(plugin, compress_level=1)
             finally:
                 try:
                     plugin.close()
@@ -255,9 +330,20 @@ class DemoSessionManager:
         if frame_mode not in _VALID_FRAME_MODES:
             raise ValueError(f"frame_mode must be one of {_VALID_FRAME_MODES}")
 
+        playback_speed = payload.get("playback_speed", 1.0)
+        if (
+            not isinstance(playback_speed, (int, float))
+            or isinstance(playback_speed, bool)
+            or playback_speed < 0.0
+            or playback_speed > 10.0
+        ):
+            raise ValueError("playback_speed must be in [0.0, 10.0] (0=instant, 1.0=real-time)")
+        playback_speed = float(playback_speed)
+
         max_actions = payload.get("max_actions", 6)
         max_pick_attempts = payload.get("max_pick_attempts", 2)
-        timeout_s = payload.get("timeout_s", 120.0)
+        default_timeout = 240.0 if playback_speed > 0 else 120.0
+        timeout_s = payload.get("timeout_s", default_timeout)
         if not isinstance(max_actions, int) or isinstance(max_actions, bool) or max_actions < 1 or max_actions > 20:
             raise ValueError("max_actions must be an integer in [1, 20]")
         if not isinstance(max_pick_attempts, int) or isinstance(max_pick_attempts, bool) or max_pick_attempts < 1 or max_pick_attempts > 10:
@@ -278,6 +364,7 @@ class DemoSessionManager:
             "seed": seed,
             "backend": backend,
             "frame_mode": frame_mode,
+            "playback_speed": playback_speed,
             "max_actions": max_actions,
             "max_pick_attempts": max_pick_attempts,
             "timeout_s": float(timeout_s),
@@ -305,11 +392,17 @@ class DemoSessionManager:
         worker.start()
         return state
 
+    def _beat(self, speed: float, base_seconds: float) -> None:
+        if speed > 0:
+            time.sleep(min(0.9, base_seconds / speed))
+
     def _run_episode_worker(self, state: DemoRunState) -> None:
         params = state.params
+        speed = float(params["playback_speed"])
         t0 = time.monotonic()
         with self._sim_lock:
             plugin = None
+            clock_helper: _RealtimeClockHelper | None = None
             try:
                 plugin, backend_sha, fault_source = self._plugin_factory(
                     params["backend"],
@@ -323,28 +416,39 @@ class DemoSessionManager:
                     timeout_s=params["timeout_s"],
                 )
 
+                state.append_event(
+                    {
+                        "run_id": state.run_id,
+                        "event_type": "phase",
+                        "phase": "observing",
+                        "step": 0,
+                        "detail": "Начальное чтение сцены MuJoCo (observe) и привязка цели",
+                    }
+                )
                 obs_res = plugin.invoke_tool("observe", {})
                 if not obs_res.success or not isinstance(obs_res.output, dict):
-                    state.append_event({
-                        "run_id": state.run_id,
-                        "event_type": "final",
-                        "success": False,
-                        "reason": "backend_unavailable",
-                        "steps_executed": 0,
-                        "pick_attempts": 0,
-                        "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
-                        "final_report": {
-                            "status": "failed",
-                            "headline": "Симулятор недоступен",
-                            "explanation": "Начальное наблюдение (observe) завершилось ошибкой.",
-                            "steps_taken": [],
-                            "recovery_events": [],
-                            "final_reason": "backend_unavailable",
-                        },
-                    })
+                    state.append_event(
+                        {
+                            "run_id": state.run_id,
+                            "event_type": "final",
+                            "success": False,
+                            "reason": "backend_unavailable",
+                            "steps_executed": 0,
+                            "pick_attempts": 0,
+                            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
+                            "final_report": {
+                                "status": "failed",
+                                "headline": "Симулятор недоступен",
+                                "explanation": "Начальное наблюдение (observe) завершилось ошибкой.",
+                                "steps_taken": [],
+                                "recovery_events": [],
+                                "final_reason": "backend_unavailable",
+                            },
+                        }
+                    )
                     return
 
-                initial_frames = _capture_cameras(plugin)
+                initial_frames = _capture_cameras(plugin, compress_level=1)
                 seq0 = state.record_frames(initial_frames)
 
                 resolution = resolve_goal_from_observation(
@@ -352,54 +456,60 @@ class DemoSessionManager:
                     obs_res.output,
                     scenario="tabletop",
                 )
-                state.append_event({
-                    "run_id": state.run_id,
-                    "event_type": "goal_resolved",
-                    "step": 0,
-                    "instruction": params["instruction"],
-                    "planner_mode": params["planner_mode"],
-                    "fault_mode": params["fault_mode"],
-                    "fault_source": fault_source,
-                    "synthetic_fault": params["synthetic_fault"],
-                    "seed": params["seed"],
-                    "backend": params["backend"],
-                    "backend_sha": backend_sha,
-                    "goal": resolution.goal.to_dict() if resolution.goal else None,
-                    "reason": resolution.reason,
-                    "explanation": resolution.explanation,
-                    "candidates": list(resolution.candidates),
-                    "observation": _compact_scene_state(obs_res.output),
-                    "frame_seq": seq0,
-                    "cameras": sorted(initial_frames.keys()),
-                })
-
-                if resolution.goal is None:
-                    reason = resolution.reason or "ambiguous_goal"
-                    state.append_event({
+                state.append_event(
+                    {
                         "run_id": state.run_id,
-                        "event_type": "final",
+                        "event_type": "goal_resolved",
                         "step": 0,
-                        "seed": params["seed"],
-                        "backend_sha": backend_sha,
+                        "instruction": params["instruction"],
                         "planner_mode": params["planner_mode"],
+                        "fault_mode": params["fault_mode"],
                         "fault_source": fault_source,
-                        "success": False,
-                        "reason": reason,
-                        "steps_executed": 0,
-                        "pick_attempts": 0,
+                        "synthetic_fault": params["synthetic_fault"],
+                        "seed": params["seed"],
+                        "backend": params["backend"],
+                        "backend_sha": backend_sha,
+                        "playback_speed": speed,
+                        "goal": resolution.goal.to_dict() if resolution.goal else None,
+                        "reason": resolution.reason,
+                        "explanation": resolution.explanation,
                         "candidates": list(resolution.candidates),
                         "observation": _compact_scene_state(obs_res.output),
                         "frame_seq": seq0,
-                        "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
-                        "final_report": {
-                            "status": "stopped",
-                            "headline": f"Команда отклонена до запуска ({reason})",
-                            "explanation": resolution.explanation,
-                            "steps_taken": [],
-                            "recovery_events": [],
-                            "final_reason": reason,
-                        },
-                    })
+                        "cameras": sorted(initial_frames.keys()),
+                    }
+                )
+                self._beat(speed, 0.35)
+
+                if resolution.goal is None:
+                    reason = resolution.reason or "ambiguous_goal"
+                    state.append_event(
+                        {
+                            "run_id": state.run_id,
+                            "event_type": "final",
+                            "step": 0,
+                            "seed": params["seed"],
+                            "backend_sha": backend_sha,
+                            "planner_mode": params["planner_mode"],
+                            "fault_source": fault_source,
+                            "success": False,
+                            "reason": reason,
+                            "steps_executed": 0,
+                            "pick_attempts": 0,
+                            "candidates": list(resolution.candidates),
+                            "observation": _compact_scene_state(obs_res.output),
+                            "frame_seq": seq0,
+                            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
+                            "final_report": {
+                                "status": "stopped",
+                                "headline": f"Команда отклонена до запуска ({reason})",
+                                "explanation": resolution.explanation,
+                                "steps_taken": [],
+                                "recovery_events": [],
+                                "final_reason": reason,
+                            },
+                        }
+                    )
                     return
 
                 if self._planner_factory is not None:
@@ -422,12 +532,33 @@ class DemoSessionManager:
                 else:
                     planner = DeterministicPlanner()
 
+                clock_helper = _RealtimeClockHelper(plugin, state, speed)
+
+                def _on_phase(phase_ev: dict[str, Any]) -> None:
+                    ev_copy = dict(phase_ev)
+                    ev_copy["demo_run_id"] = state.run_id
+                    phase_name = ev_copy.get("phase")
+                    if phase_name == "executing":
+                        tc = ev_copy.get("tool_call") or {}
+                        clock_helper.reset_segment(int(ev_copy.get("step", 0)), tc.get("tool"))
+                    state.append_event(ev_copy)
+
+                    if speed > 0:
+                        if phase_name == "planning" and params["planner_mode"] == "deterministic":
+                            self._beat(speed, 0.35)
+                        elif phase_name == "validating":
+                            self._beat(speed, 0.20)
+                        elif phase_name == "analyzing":
+                            self._beat(speed, 0.70)
+                        elif phase_name in {"post_observe", "post_verify"}:
+                            self._beat(speed, 0.25)
+
                 def _on_loop_event(ev: dict[str, Any]) -> None:
                     ev_copy = dict(ev)
                     ev_copy["demo_run_id"] = state.run_id
                     ev_copy["synthetic_fault"] = params["synthetic_fault"]
                     if ev_copy.get("event_type") in {"initial_check", "step", "final"}:
-                        captured = _capture_cameras(plugin)
+                        captured = _capture_cameras(plugin, compress_level=1)
                         fseq = state.record_frames(captured)
                         if fseq is not None:
                             ev_copy["frame_seq"] = fseq
@@ -435,6 +566,8 @@ class DemoSessionManager:
                         elif state.frame_seq >= 0:
                             ev_copy["frame_seq"] = state.frame_seq
                     state.append_event(ev_copy)
+                    if speed > 0 and ev_copy.get("event_type") in {"plan_created", "plan_updated"}:
+                        self._beat(speed, 0.35)
 
                 run_orchestrator_loop(
                     goal=resolution.goal,
@@ -446,27 +579,32 @@ class DemoSessionManager:
                     backend_sha=backend_sha,
                     fault_source=fault_source,
                     on_event=_on_loop_event,
+                    on_phase=_on_phase,
                 )
             except Exception as exc:  # noqa: BLE001
-                state.append_event({
-                    "run_id": state.run_id,
-                    "event_type": "final",
-                    "step": 0,
-                    "success": False,
-                    "reason": "server_internal_error",
-                    "steps_executed": 0,
-                    "pick_attempts": 0,
-                    "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
-                    "final_report": {
-                        "status": "failed",
-                        "headline": "Внутренняя ошибка тестового стенда",
-                        "explanation": f"Исключение типа {type(exc).__name__} при выполнении эпизода.",
-                        "steps_taken": [],
-                        "recovery_events": [],
-                        "final_reason": "server_internal_error",
-                    },
-                })
+                state.append_event(
+                    {
+                        "run_id": state.run_id,
+                        "event_type": "final",
+                        "step": 0,
+                        "success": False,
+                        "reason": "server_internal_error",
+                        "steps_executed": 0,
+                        "pick_attempts": 0,
+                        "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
+                        "final_report": {
+                            "status": "failed",
+                            "headline": "Внутренняя ошибка тестового стенда",
+                            "explanation": f"Исключение типа {type(exc).__name__} при выполнении эпизода.",
+                            "steps_taken": [],
+                            "recovery_events": [],
+                            "final_reason": "server_internal_error",
+                        },
+                    }
+                )
             finally:
+                if clock_helper is not None:
+                    clock_helper.restore()
                 if plugin is not None:
                     try:
                         plugin.close()
@@ -479,14 +617,13 @@ class DemoSessionManager:
 
 
 class _DemoHandler(BaseHTTPRequestHandler):
-    server_version = "SO101DemoServer/0.3"
+    server_version = "SO101DemoServer/0.4"
 
     @property
     def manager(self) -> DemoSessionManager:
         return self.server.manager  # type: ignore[attr-defined]
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A003
-        # Silence per-request console spam (and never log request payloads/secrets).
         return
 
     def _send_bytes(self, status: int, content_type: str, data: bytes) -> None:
@@ -697,7 +834,6 @@ class _DemoHandler(BaseHTTPRequestHandler):
                     self.wfile.flush()
 
                 if not batch and not done_now:
-                    # SSE comment keepalive so browser connection never stalls on slow VLM calls.
                     self.wfile.write(b": keepalive\n\n")
                     self.wfile.flush()
 

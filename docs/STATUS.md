@@ -20,8 +20,8 @@
   - **Сквозное восстановление `OBJECT_LOST`:** `pick(ok)` → `place(OBJECT_LOST)` → перепланирование `pick(ok)` → `place(ok)` → `goal_satisfied: true` (`4` запроса, `9579` токенов, `0.2716 ₽`).
   - **Другая цель на том же `seed=0` (`Move yellow cube to right`):** `pick(yellow_cube_01)` → `place(right)` → `goal_satisfied: true` (`15.08 s`, `2` запроса, `4650` токенов, `0.1320 ₽`).
 - [x] **Локальный тестовый стенд (`demo/server.py`, `demo/index.html`):**
-  - **66/66 тестов пройдены (`pytest -v --ignore=tests/test_adversarial_100.py`):** добавлено 5 unit-тестов `tests/test_demo_server.py` (строгий `127.0.0.1`, сокрытие `MTR_API_KEY`, SSE-поток восстановления, PNG-кадры `front`/`wrist`, `409 Conflict` при занятом симуляторе, отказ без движения).
-  - **Сквозная проверка в браузере на живом MuJoCo (`http://127.0.0.1:8765`, `seed=0`, `Deterministic` + искусственный `GRASP_FAILED`):** обе камеры `CAM · FRONT` и `CAM · WRIST` отрисовались, `step 1` (`GRASP_FAILED` → `re_observe_and_retry_pick`) → переплан `v2` → `pick` → `place` → `goal_satisfied: true`, `steps=3`, `pick_attempts=2`, архивное переключение кадров `seq=1..5` работает без ошибок JS.
+  - **67/67 тестов пройдены (`pytest -v --ignore=tests/test_adversarial_100.py`):** добавлено 6 тестов `tests/test_demo_server.py` (строгий `127.0.0.1`, сокрытие `MTR_API_KEY`, SSE-поток восстановления, PNG-кадры `front`/`wrist`, `409 Conflict`, отказ без движения и реальный прогон MuJoCo с потоком `live_frame` + `phase`).
+  - **Сквозная проверка в браузере в реальном времени (`http://127.0.0.1:8765`, `seed=0`, `playback_speed=1.0×`, `Deterministic` + искусственный `GRASP_FAILED`):** обе камеры `CAM · FRONT` и `CAM · WRIST` транслировали движение руки (`178` сохранённых пар кадров за `22.1 s` при `sim_time_s = 17.23 s`), живой степпер показал фазы `analyzing` → `executing` → `Завершено`, видеоплеер повтора и скраббер кадров работают без ошибок JS.
 - [ ] **Этап 5 — Сравнительный бенчмарк (10 seed, цель ≥8/10):** ожидает согласования протокола сбоя и 10 seed с Владом и Ваней.
 
 ## Известные ограничения

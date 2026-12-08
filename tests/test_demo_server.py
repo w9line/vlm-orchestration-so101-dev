@@ -115,6 +115,7 @@ def test_demo_server_streams_recovery_events_and_png_frames() -> None:
                 "instruction": "Перенеси красный кубик в левую зону",
                 "planner_mode": "deterministic",
                 "inject_grasp_failure": True,
+                "playback_speed": 0,
                 "seed": 0,
             },
         )
@@ -128,6 +129,9 @@ def test_demo_server_streams_recovery_events_and_png_frames() -> None:
         assert "goal_resolved" in event_types
         assert "plan_created" in event_types
         assert "plan_updated" in event_types
+        assert "phase" in event_types
+        phases = [e["phase"] for e in events if e["event_type"] == "phase"]
+        assert {"observing", "planning", "validating", "executing", "analyzing"}.issubset(set(phases))
         assert event_types[-1] == "final"
 
         final_ev = events[-1]
@@ -176,7 +180,7 @@ def test_demo_server_returns_409_when_simulator_busy() -> None:
         code1, res1 = _http_json(
             f"{base}/api/runs",
             method="POST",
-            body={"instruction": "Move red cube to left", "planner_mode": "deterministic"},
+            body={"instruction": "Move red cube to left", "planner_mode": "deterministic", "playback_speed": 0},
         )
         assert code1 == 202
         assert entered.wait(timeout=3.0)
@@ -226,16 +230,51 @@ def test_demo_server_stops_cleanly_on_rejected_goal_without_motion() -> None:
         code, started = _http_json(
             f"{base}/api/runs",
             method="POST",
-            body={"instruction": "Не трогай красный кубик", "planner_mode": "deterministic"},
+            body={"instruction": "Не трогай красный кубик", "planner_mode": "deterministic", "playback_speed": 0},
         )
         assert code == 202
         events = _read_sse_events(f"{base}/api/runs/{started['run_id']}/events")
-        assert [e["event_type"] for e in events] == ["goal_resolved", "final"]
-        assert events[0]["goal"] is None
-        assert events[0]["reason"] == "unsupported_goal"
-        assert events[1]["success"] is False
-        assert events[1]["steps_executed"] == 0
+        non_phase = [e for e in events if e["event_type"] != "phase"]
+        assert [e["event_type"] for e in non_phase] == ["goal_resolved", "final"]
+        assert non_phase[0]["goal"] is None
+        assert non_phase[0]["reason"] == "unsupported_goal"
+        assert non_phase[1]["success"] is False
+        assert non_phase[1]["steps_executed"] == 0
         assert created_plugins and created_plugins[0].motion_calls == []
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.mujoco
+def test_demo_server_realtime_mujoco_streams_live_frames_and_phases() -> None:
+    srv = create_server(host="127.0.0.1", port=0, default_backend="oracle")
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    port = srv.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    try:
+        code, started = _http_json(
+            f"{base}/api/runs",
+            method="POST",
+            body={
+                "instruction": "Перенеси красный кубик в левую зону",
+                "planner_mode": "deterministic",
+                "fault_mode": "none",
+                "playback_speed": 4.0,
+                "seed": 0,
+            },
+        )
+        assert code == 202
+        events = _read_sse_events(f"{base}/api/runs/{started['run_id']}/events")
+        live_frames = [e for e in events if e["event_type"] == "live_frame"]
+        phases = [e["phase"] for e in events if e["event_type"] == "phase"]
+        final_ev = events[-1]
+        assert final_ev["event_type"] == "final"
+        assert final_ev["success"] is True
+        assert final_ev["elapsed_ms"] >= 3000.0
+        assert len(live_frames) >= 20
+        assert {"observing", "planning", "validating", "executing", "post_observe", "post_verify"}.issubset(set(phases))
     finally:
         srv.shutdown()
         srv.server_close()

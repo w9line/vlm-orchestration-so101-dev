@@ -30,7 +30,13 @@ def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
     return struct.pack("!I", len(data)) + chunk_type + data + struct.pack("!I", crc)
 
 
-def encode_rgb8_base64_to_png_bytes(rgb_b64: str, width: int, height: int) -> bytes:
+def encode_rgb8_base64_to_png_bytes(
+    rgb_b64: str,
+    width: int,
+    height: int,
+    *,
+    compress_level: int = 6,
+) -> bytes:
     """Convert uncompressed rgb8/base64 frame from OracleBackend into raw PNG bytes (stdlib only)."""
     raw_rgb = base64.b64decode(rgb_b64)
     expected = width * height * 3
@@ -45,7 +51,7 @@ def encode_rgb8_base64_to_png_bytes(rgb_b64: str, width: int, height: int) -> by
         scanlines.extend(raw_rgb[start : start + stride])
 
     ihdr = struct.pack("!IIBBBBB", width, height, 8, 2, 0, 0, 0)  # 8-bit RGB
-    idat = zlib.compress(bytes(scanlines), level=6)
+    idat = zlib.compress(bytes(scanlines), level=compress_level)
     return (
         b"\x89PNG\r\n\x1a\n"
         + _png_chunk(b"IHDR", ihdr)

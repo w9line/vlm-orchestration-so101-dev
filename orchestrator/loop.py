@@ -218,6 +218,7 @@ def run(
     fault_source: str | None = None,
     trace_path: str | Path | None = None,
     on_event: Callable[[dict[str, Any]], None] | None = None,
+    on_phase: Callable[[dict[str, Any]], None] | None = None,
 ) -> RunResult:
     """Execute one bounded observe -> plan -> validate -> act -> observe -> verify -> replan episode."""
     limits = limits or RunLimits()
@@ -248,6 +249,13 @@ def run(
         if on_event is not None:
             try:
                 on_event(dict(event))
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _phase(phase: str, step: int = 0, **extra: Any) -> None:
+        if on_phase is not None:
+            try:
+                on_phase({"run_id": run_id, "event_type": "phase", "phase": phase, "step": step, **extra})
             except Exception:  # noqa: BLE001
                 pass
 
@@ -321,6 +329,7 @@ def run(
         )
 
     # 1. Dynamic tool discovery ("ручка плагина отдаёт описание доступных тулов").
+    _phase("tool_catalog", 0, detail="Чтение доступных инструментов (list_tools)")
     try:
         catalog = ToolCatalog.from_plugin(plugin, allowed_motion_tools=limits.allowed_motion_tools)
     except Exception:  # noqa: BLE001
@@ -341,6 +350,7 @@ def run(
         return _finish(False, "ambiguous_goal")
 
     # 3. Initial observe + independent verify.
+    _phase("observing", 0, detail="Чтение начального состояния сцены (observe)")
     obs_res, obs_exc = _safe_invoke(plugin, "observe", {})
     if obs_exc is not None or obs_res is None:
         _emit({**_base_event("initial_observe", 0), "status": "failed", "error": {"code": "BACKEND_UNAVAILABLE", "retryable": False}})
@@ -356,6 +366,7 @@ def run(
         return _finish(False, "backend_unavailable")
     obs_seq = 1
 
+    _phase("initial_verify", 0, detail="Независимая проверка цели до планирования (verify)", obs_seq=obs_seq)
     ver_res, ver_exc = _safe_invoke(plugin, "verify", {"predicate": goal.predicate})
     if ver_exc is not None or ver_res is None:
         _emit({**_base_event("initial_verify", 0), "status": "failed", "error": {"code": "BACKEND_UNAVAILABLE", "retryable": False}})
@@ -439,6 +450,13 @@ def run(
                 failure_analysis=last_failure_analysis,
                 remaining_timeout_s=max(0.001, limits.timeout_s - (time.monotonic() - start_monotonic)),
             )
+            _phase(
+                "planning",
+                step_num,
+                planner_mode=planner_mode,
+                obs_seq=input_obs_seq,
+                detail=f"Шаг {step_num}: планировщик ({planner_mode}) выбирает действие по obs_seq={input_obs_seq}",
+            )
             t0 = time.monotonic()
             try:
                 decision = planner.choose(ctx)
@@ -498,6 +516,12 @@ def run(
                 return _finish(False, stop_reason)
 
             call = decision.as_tool_call()
+            _phase(
+                "validating",
+                step_num,
+                tool_call=call.to_dict(),
+                detail=f"Шаг {step_num}: валидация схемы и инвариантов для {call.tool}",
+            )
             try:
                 catalog.validate_motion_call(call)
             except ToolValidationError as exc:
@@ -573,6 +597,13 @@ def run(
             return _finish(False, "pick_budget_exhausted")
 
         # Execute validated tool call.
+        _phase(
+            "executing",
+            step_num,
+            tool_call=validated_call.to_dict(),
+            obs_seq=input_obs_seq,
+            detail=f"Шаг {step_num}: физическое выполнение {validated_call.tool} в симуляторе",
+        )
         t_exec = time.monotonic()
         act_res, act_exc = _safe_invoke(plugin, validated_call.tool, validated_call.arguments)
         exec_ms = (time.monotonic() - t_exec) * 1000.0
@@ -582,6 +613,7 @@ def run(
             pick_attempts += 1
 
         # Always refresh world state via fresh observe after every action (even on exception).
+        _phase("post_observe", step_num, tool_call=validated_call.to_dict(), detail=f"Шаг {step_num}: свежее observe() после действия")
         obs_after, obs_after_exc = _safe_invoke(plugin, "observe", {})
         fresh_obs = _extract_observation(obs_after) if (obs_after and obs_after_exc is None) else None
         if fresh_obs is None:
@@ -602,6 +634,7 @@ def run(
         output_obs_seq = obs_seq
 
         # Independent verify after fresh observe (also after ambiguous action exception).
+        _phase("post_verify", step_num, obs_seq=output_obs_seq, detail=f"Шаг {step_num}: независимая проверка verify() по obs_seq={output_obs_seq}")
         ver_after, ver_after_exc = _safe_invoke(plugin, "verify", {"predicate": goal.predicate})
         if ver_after_exc is not None or ver_after is None:
             _emit({
@@ -646,6 +679,7 @@ def run(
         err_dict = _safe_error_dict(act_res.error)
         failure_diag: FailureAnalysis | None = None
         if not act_res.success:
+            _phase("analyzing", step_num, tool_call=validated_call.to_dict(), detail=f"Шаг {step_num}: анализ сбоя (FailureAnalyzer)")
             failure_diag = analyze_failure(
                 act_res.error,
                 validated_call,
