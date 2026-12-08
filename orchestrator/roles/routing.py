@@ -12,15 +12,12 @@ from urllib.parse import urlparse
 
 from ..contracts import FrameUnavailableError, PlannerTransportError
 from ..planners.vlm import (
-    DEFAULT_LOCAL_QWEN_MODEL,
-    DEFAULT_LOCAL_QWEN_URL,
-    DEFAULT_ROUTERAI_MODEL,
-    DEFAULT_ROUTERAI_URL,
     FrameMode,
     FrameProviderFn,
     TransportFn,
     _default_http_post,
     _extract_json_object,
+    resolve_profile_defaults,
 )
 from .contracts import (
     ALL_ROLES,
@@ -55,20 +52,9 @@ def _host_of(url: str) -> str:
 def _resolve_profile_defaults(
     profile: Literal["routerai", "mtr", "local_qwen"],
 ) -> tuple[str, str, str | None, AuthMode]:
-    if profile == "local_qwen":
-        local_key = os.getenv("LOCAL_VLM_API_KEY")
-        return (
-            (os.getenv("LOCAL_VLM_BASE_URL") or DEFAULT_LOCAL_QWEN_URL).rstrip("/"),
-            os.getenv("LOCAL_VLM_MODEL") or DEFAULT_LOCAL_QWEN_MODEL,
-            local_key,
-            "bearer" if local_key else "none",
-        )
-    return (
-        (os.getenv("MTR_BASE_URL") or os.getenv("ROUTERAI_BASE_URL") or DEFAULT_ROUTERAI_URL).rstrip("/"),
-        os.getenv("MTR_MODEL") or os.getenv("ROUTERAI_MODEL") or DEFAULT_ROUTERAI_MODEL,
-        os.getenv("MTR_API_KEY") or os.getenv("ROUTERAI_API_KEY"),
-        "bearer",
-    )
+    base_url, model, key = resolve_profile_defaults(profile)
+    auth_mode: AuthMode = "none" if (profile == "local_qwen" and not key) else "bearer"
+    return base_url, model, key, auth_mode
 
 
 def _resolve_host_bound_route(

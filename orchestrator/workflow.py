@@ -565,13 +565,15 @@ def run_workflow(
 
             step_num = state.actions_executed + 1
             picks_used = state.pick_attempts_by_goal.get(gkey, 0)
+            pre_obs = state.current_obs
+            pre_obs_seq = state.obs_seq
             outcome = execute_motion_step(
                 plugin=plugin,
                 catalog=catalog,
                 goal=active_goal,
                 validated_call=valid_call,
-                current_obs=state.current_obs,
-                obs_seq=state.obs_seq,
+                current_obs=pre_obs,
+                obs_seq=pre_obs_seq,
                 step_num=step_num,
                 remaining_actions=limits.max_actions - state.actions_executed,
                 remaining_pick_attempts=max(0, limits.max_pick_attempts_per_goal - picks_used),
@@ -615,11 +617,12 @@ def run_workflow(
             confirmed_goals_objs = [g for g in state.mission_goals if _goal_key(g) in state.confirmed_keys]
             drifted_confirmed = _find_unsatisfied_goals(confirmed_goals_objs, state.current_obs)
 
-            # Role 3: Post-action step_verify (PNG attached per Route config).
+            # Role 3: Post-action step_verify (both pre/post snapshots + obs_seq + PNG attached per route config).
             sv_res, sv_err = _call_role(
                 "step_verify",
                 {
                     "active_subtask": subtask.to_dict(),
+                    "input_obs_seq": pre_obs_seq,
                     "obs_seq": state.obs_seq,
                     "executed_call": valid_call.to_dict(),
                     "expected_postcondition": planned_step.expected_postcondition,
@@ -628,6 +631,7 @@ def run_workflow(
                         "status": outcome.status,
                         "error": outcome.error_dict,
                     },
+                    "state_before": pre_obs,
                     "state_after": state.current_obs,
                     "state_matches_expected": post_ok and not drifted_confirmed,
                     "verify_summary": outcome.verify_summary,
@@ -666,10 +670,12 @@ def run_workflow(
                     "step_verify",
                     {
                         "active_subtask": subtask.to_dict(),
+                        "input_obs_seq": pre_obs_seq,
                         "obs_seq": state.obs_seq,
                         "executed_call": valid_call.to_dict(),
                         "expected_postcondition": planned_step.expected_postcondition,
                         "plugin_result": {"success": outcome.plugin_success, "status": outcome.status, "error": outcome.error_dict},
+                        "state_before": pre_obs,
                         "state_after": state.current_obs,
                         "state_matches_expected": post_ok,
                         "verify_summary": outcome.verify_summary,

@@ -54,6 +54,15 @@ def test_workflow_nominal_single_transfer_does_not_call_recovery(tmp_path: Path)
     assert "recovery" not in roles_called
     assert {"decompose", "tool_plan", "step_verify", "subtask_verify", "mission_verify"}.issubset(set(roles_called))
 
+    # Role 3 (step_verify) must receive both state_before (input_obs_seq) and state_after (obs_seq).
+    step_verify_payloads = [p for r, p in decider.calls if r == "step_verify"]
+    assert len(step_verify_payloads) == 2
+    for sv_payload in step_verify_payloads:
+        assert "state_before" in sv_payload and "state_after" in sv_payload
+        assert sv_payload["obs_seq"] == sv_payload["input_obs_seq"] + 1
+    assert step_verify_payloads[0]["state_before"]["held_object_id"] is None
+    assert step_verify_payloads[0]["state_after"]["held_object_id"] == "red_cube_01"
+
     lines = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines() if line.strip()]
     role_events = [e for e in lines if e["event_type"] == "role_decision"]
     assert role_events

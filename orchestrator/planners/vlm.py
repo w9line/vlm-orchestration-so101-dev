@@ -119,6 +119,59 @@ def _extract_json_object(text: str) -> dict[str, Any]:
     return parsed
 
 
+def resolve_profile_defaults(
+    profile: Literal["routerai", "mtr", "local_qwen"],
+) -> tuple[str, str, str | None]:
+    """Resolve (base_url, model, api_key) without mixing URL and API key across MTR and RouterAI."""
+    if profile == "local_qwen":
+        return (
+            (os.getenv("LOCAL_VLM_BASE_URL") or DEFAULT_LOCAL_QWEN_URL).strip().rstrip("/"),
+            (os.getenv("LOCAL_VLM_MODEL") or DEFAULT_LOCAL_QWEN_MODEL).strip(),
+            os.getenv("LOCAL_VLM_API_KEY") or None,
+        )
+
+    r_url = (os.getenv("ROUTERAI_BASE_URL") or "").strip() or None
+    r_model = (os.getenv("ROUTERAI_MODEL") or "").strip() or None
+    r_key = (os.getenv("ROUTERAI_API_KEY") or "").strip() or None
+    m_url = (os.getenv("MTR_BASE_URL") or "").strip() or None
+    m_model = (os.getenv("MTR_MODEL") or "").strip() or None
+    m_key = (os.getenv("MTR_API_KEY") or "").strip() or None
+
+    if profile == "mtr":
+        if m_url and not m_key and r_key:
+            raise ValueError(
+                "Mixed MTR_BASE_URL and ROUTERAI_API_KEY in profile='mtr'; set MTR_API_KEY explicitly"
+            )
+        return (
+            (m_url or DEFAULT_ROUTERAI_URL).rstrip("/"),
+            m_model or DEFAULT_ROUTERAI_MODEL,
+            m_key,
+        )
+
+    if profile == "routerai":
+        if m_url and not r_url and r_key and not m_key:
+            raise ValueError(
+                "Mixed MTR_BASE_URL and ROUTERAI_API_KEY; set MTR_API_KEY or ROUTERAI_BASE_URL explicitly"
+            )
+        if r_url and not r_key and m_key and not m_url:
+            raise ValueError(
+                "Mixed ROUTERAI_BASE_URL and MTR_API_KEY; set ROUTERAI_API_KEY or MTR_BASE_URL explicitly"
+            )
+        if r_url is not None or r_model is not None or r_key is not None:
+            return (
+                (r_url or DEFAULT_ROUTERAI_URL).rstrip("/"),
+                r_model or DEFAULT_ROUTERAI_MODEL,
+                r_key,
+            )
+        return (
+            (m_url or DEFAULT_ROUTERAI_URL).rstrip("/"),
+            m_model or DEFAULT_ROUTERAI_MODEL,
+            m_key,
+        )
+
+    raise ValueError(f"unsupported VLM profile: {profile!r}")
+
+
 @dataclass(frozen=True)
 class VLMConfig:
     """Configuration for OpenAI-compatible VLM Chat Completions client."""
@@ -152,33 +205,11 @@ class VLMConfig:
         frame_mode: FrameMode = "none",
         timeout_s: float = 60.0,
     ) -> "VLMConfig":
-        if profile == "local_qwen":
-            resolved_url = base_url or os.getenv("LOCAL_VLM_BASE_URL") or DEFAULT_LOCAL_QWEN_URL
-            resolved_model = model or os.getenv("LOCAL_VLM_MODEL") or DEFAULT_LOCAL_QWEN_MODEL
-            resolved_key = api_key if api_key is not None else os.getenv("LOCAL_VLM_API_KEY")
-        else:
-            # Both "routerai" and legacy "mtr" profiles use MTR_* with ROUTERAI_* fallback and RouterAI defaults.
-            resolved_url = (
-                base_url
-                or os.getenv("MTR_BASE_URL")
-                or os.getenv("ROUTERAI_BASE_URL")
-                or DEFAULT_ROUTERAI_URL
-            )
-            resolved_model = (
-                model
-                or os.getenv("MTR_MODEL")
-                or os.getenv("ROUTERAI_MODEL")
-                or DEFAULT_ROUTERAI_MODEL
-            )
-            resolved_key = (
-                api_key
-                if api_key is not None
-                else (os.getenv("MTR_API_KEY") or os.getenv("ROUTERAI_API_KEY"))
-            )
+        resolved_url, resolved_model, resolved_key = resolve_profile_defaults(profile)
         return cls(
-            base_url=resolved_url.rstrip("/"),
-            model=resolved_model,
-            api_key=resolved_key,
+            base_url=(base_url or resolved_url).rstrip("/"),
+            model=model or resolved_model,
+            api_key=api_key if api_key is not None else resolved_key,
             frame_mode=frame_mode,
             timeout_s=timeout_s,
         )

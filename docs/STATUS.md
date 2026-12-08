@@ -28,8 +28,12 @@
   - Закрыты 3 замечания ревью: привязка API-ключа к хосту и скрытие из `repr(RoleRoute)`, списание бюджета ролей **до** каждого HTTP-запроса и безопасная обработка `{"choices":[null]}` (`16` тестов в `tests/test_roles_contracts_and_routing.py`).
   - Общее ядро шага вынесено в `orchestrator/_step_executor.py`; регрессии `single` пройдены без потерь (`185` тестов).
   - Подключён режим `--orchestrator-mode roles` (`orchestrator/workflow.py` + `tests/test_workflow_six_roles.py`, всего **`195/195` тестов**): подтверждены штатный перенос (без вызова `recovery`), два упорядоченных переноса в MuJoCo (`red_cube_01 -> left`, затем `yellow_cube_01 -> right`), восстановление `GRASP_FAILED` на `seed=0`, отказ переставленного `TaskPlan` до движения, блокировка дрейфа первого кубика после второго переноса и повтор `OBJECT_LOST` через `pick -> place`, а также жёсткая остановка без лишних вызовов ролей 3/4.
-  - Трассы MuJoCo (`roles`): `artifacts/traces/roles_seed0_nominal.jsonl`, `artifacts/traces/roles_seed0_ordered_two_cubes.jsonl`, `artifacts/traces/roles_seed0_grasp_recovery.jsonl`.
-  - Следующий шаг: живой прогон 6 ролей с `google/gemini-3.1-flash-lite` через RouterAI на тех же сценариях.
+  - Трассы MuJoCo (`roles`, deterministic): `artifacts/traces/roles_seed0_nominal.jsonl`, `artifacts/traces/roles_seed0_ordered_two_cubes.jsonl`, `artifacts/traces/roles_seed0_grasp_recovery.jsonl`.
+- [x] **Живой прогон 6 ролей на `google/gemini-3.1-flash-lite` (RouterAI, `seed=0`, `step_verify` с `frame_mode="front"`):**
+  - Предварительно закрыты защита от смешивания `MTR_*`/`ROUTERAI_*` (в `RoleRoutingConfig` и `VLMConfig`) и передача `state_before` + `input_obs_seq` в `step_verify`; полный прогон: **`196/196` тестов за `27.24 s`**.
+  - **Штатный перенос (`live_vlm_roles_seed0_nominal.jsonl`):** `goal_satisfied=True`, `6` HTTP-запросов (`0` repair, `recovery` не вызывалась), `step_verify` с PNG `front` (`2/2`), `22.83 s`, `6792` токенов, `0.2345 ₽`.
+  - **Два упорядоченных кубика (`live_vlm_roles_seed0_ordered_two_cubes.jsonl`):** `red_cube_01 -> left`, затем `yellow_cube_01 -> right`, `goal_satisfied=True`, `10` HTTP-запросов (`0` repair), `step_verify` с PNG `front` (`4/4`), `62.88 s`, `12586` токенов, `0.4081 ₽`.
+  - **Восстановление `GRASP_FAILED` (`live_vlm_roles_seed0_grasp_recovery.jsonl`):** `goal_satisfied=True`, `9` HTTP-запросов (`0` repair, `step_verify(failed)` → `recovery` → `tool_plan v2` на `obs_seq=2` → `pick` → `place`), `step_verify` с PNG `front` (`3/3`), `22.25 s`, `10586` токенов, `0.3404 ₽`.
 
 ## Известные ограничения
 1. **Проходимость разных кубиков в `so101-oracle-backend@234b140`:** в ходе проверки `seeds 0..4` подтверждено, что `blue_cube_01` на `seeds 0..3` даёт `TARGET_UNREACHABLE`/`GRASP_FAILED`, а `green_cube_01` на `seed=0` даёт `GRASP_FAILED` + `OBJECT_LOST` на `place` (исчерпывая `max_pick_attempts=2`). Эти ограничения физики бэкенда фиксируются честно и не маскируются оркестратором.

@@ -17,8 +17,9 @@ ROLE_SYSTEM_PROMPTS: dict[RoleName, str] = {
     "decompose": (
         "Role 1: Task Decomposer for SO-101 tabletop robot.\n"
         "Return EXACTLY ONE JSON object with NO extra text and exact keys:\n"
-        '{"status":"ok"|"rejected","task_plan_version":<int>=1,"subtasks":[{"subtask_id":"s1","instruction":"...","target_object":"<id>","destination":{"kind":"region","region":"left"|"center"|"right"}}],"reason":"<snake_case>"}\n'
+        '{"status":"ok"|"rejected","task_plan_version":<int>,"subtasks":[{"subtask_id":"s1","instruction":"...","target_object":"<id>","destination":{"kind":"region","region":"left"|"center"|"right"}}],"reason":"<snake_case>"}\n'
         "Rules:\n"
+        "- Echo task_plan_version from input exactly.\n"
         "- Support 1 or 2 sequential transfers of DISTINCT cubes present in scene_state.objects into regions left/center/right.\n"
         "- Preserve user-requested order strictly (e.g. 'first red then blue' -> s1 red, s2 blue).\n"
         "- Reject ambiguous, negated, missing-object, container/stack/push, >2-cube, or conflicting same-cube instructions with status='rejected' and subtasks=[]."
@@ -26,8 +27,9 @@ ROLE_SYSTEM_PROMPTS: dict[RoleName, str] = {
     "tool_plan": (
         "Role 2: Inner Tool Planner for one SO-101 subtask.\n"
         "Return EXACTLY ONE JSON object with exact keys:\n"
-        '{"status":"ok"|"stop","subtask_id":"<id>","tool_plan_version":<int>=1,"base_obs_seq":<int>=1,"steps":[{"tool":"pick"|"place"|"release","arguments":{...},"expected_postcondition":"holding_target"|"object_in_region_released"|"gripper_released"}],"reason":"<snake_case>"}\n'
+        '{"status":"ok"|"stop","subtask_id":"<id>","tool_plan_version":<int>,"base_obs_seq":<int>,"steps":[{"tool":"pick"|"place"|"release","arguments":{...},"expected_postcondition":"holding_target"|"object_in_region_released"|"gripper_released"}],"reason":"<snake_case>"}\n'
         "Rules:\n"
+        "- Echo active_subtask.subtask_id, input tool_plan_version, and base_obs_seq (= input obs_seq) EXACTLY.\n"
         "- Plan 1..3 valid tool steps from allowed_tools matching exact schemas for the active subtask.\n"
         "- Respect scene_state.held_object_id: if holding foreign cube and release allowed, release first; if holding target cube, plan place; if empty, plan pick then place.\n"
         "- If infeasible or out of budget, return status='stop' with steps=[]."

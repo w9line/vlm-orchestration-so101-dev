@@ -556,3 +556,53 @@ def test_vlm_role_client_debits_budget_before_http_and_handles_malformed_choices
     assert len(repair_client.call_history) == 2
     assert [e["status"] for e in repair_client.call_history] == ["invalid_output", "ok"]
 
+
+def test_profile_routing_blocks_mixed_mtr_and_routerai_env_vars(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from orchestrator.planners.vlm import VLMConfig
+
+    for var in (
+        "MTR_BASE_URL",
+        "MTR_MODEL",
+        "MTR_API_KEY",
+        "ROUTERAI_BASE_URL",
+        "ROUTERAI_MODEL",
+        "ROUTERAI_API_KEY",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    for r in ALL_ROLES:
+        for suffix in ("BASE_URL", "MODEL", "API_KEY", "AUTH_MODE", "FRAME_MODE", "TIMEOUT_S"):
+            monkeypatch.delenv(f"SO101_ROLE_{r.upper()}_{suffix}", raising=False)
+
+    # Mixed env: MTR_BASE_URL + ROUTERAI_API_KEY without MTR_API_KEY must NOT send RouterAI key to MTR URL!
+    monkeypatch.setenv("MTR_BASE_URL", "https://mtr.internal.example/v1")
+    monkeypatch.setenv("ROUTERAI_API_KEY", "routerai-only-secret")
+    with pytest.raises(ValueError, match="Mixed MTR_BASE_URL and ROUTERAI_API_KEY"):
+        RoleRoutingConfig.from_env(profile="routerai")
+    with pytest.raises(ValueError, match="Mixed MTR_BASE_URL and ROUTERAI_API_KEY"):
+        VLMConfig.from_env(profile="routerai")
+
+    # Reverse mix: ROUTERAI_BASE_URL + MTR_API_KEY without ROUTERAI_API_KEY is also blocked.
+    monkeypatch.delenv("MTR_BASE_URL")
+    monkeypatch.delenv("ROUTERAI_API_KEY")
+    monkeypatch.setenv("ROUTERAI_BASE_URL", "https://routerai-custom.example/v1")
+    monkeypatch.setenv("MTR_API_KEY", "mtr-only-secret")
+    with pytest.raises(ValueError, match="Mixed ROUTERAI_BASE_URL and MTR_API_KEY"):
+        RoleRoutingConfig.from_env(profile="routerai")
+
+    # Isolated dual-provider env: each profile keeps its own URL and key cleanly.
+    monkeypatch.setenv("MTR_BASE_URL", "https://mtr.internal.example/v1")
+    monkeypatch.setenv("MTR_API_KEY", "mtr-only-secret")
+    monkeypatch.setenv("ROUTERAI_BASE_URL", "https://routerai.ru/api/v1")
+    monkeypatch.setenv("ROUTERAI_API_KEY", "routerai-only-secret")
+
+    router_cfg = RoleRoutingConfig.from_env(profile="routerai")
+    assert router_cfg.for_role("decompose").base_url == "https://routerai.ru/api/v1"
+    assert router_cfg.for_role("decompose").api_key == "routerai-only-secret"
+
+    mtr_cfg = RoleRoutingConfig.from_env(profile="mtr")
+    assert mtr_cfg.for_role("decompose").base_url == "https://mtr.internal.example/v1"
+    assert mtr_cfg.for_role("decompose").api_key == "mtr-only-secret"
+
+
