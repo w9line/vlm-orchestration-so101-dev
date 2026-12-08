@@ -38,7 +38,9 @@ def encode_rgb8_base64_to_png_bytes(
     compress_level: int = 6,
 ) -> bytes:
     """Convert uncompressed rgb8/base64 frame from OracleBackend into raw PNG bytes (stdlib only)."""
-    raw_rgb = base64.b64decode(rgb_b64)
+    if any(type(size) is not int or not 1 <= size <= 0x7FFFFFFF for size in (width, height)):
+        raise ValueError("Invalid PNG dimensions")
+    raw_rgb = base64.b64decode(rgb_b64, validate=True)
     expected = width * height * 3
     if len(raw_rgb) != expected:
         raise ValueError(f"rgb8 buffer length {len(raw_rgb)} does not match {width}x{height}x3={expected}")

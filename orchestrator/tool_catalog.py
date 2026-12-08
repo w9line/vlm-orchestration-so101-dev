@@ -40,7 +40,7 @@ class ToolCatalog:
     ) -> "ToolCatalog":
         all_map = {spec.name: spec for spec in specs}
         motion = {
-            name: spec for name, spec in all_map.items() if name in allowed_motion_tools
+            name: spec for name, spec in all_map.items() if name in allowed_motion_tools and name in DEFAULT_ALLOWED_MOTION_TOOLS
         }
         obs = {
             name: spec for name, spec in all_map.items() if name in OBSERVATION_TOOL_NAMES

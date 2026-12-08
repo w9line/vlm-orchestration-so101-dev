@@ -36,14 +36,18 @@
 
 ## Быстрые команды проверки
 ```powershell
-# 1. Быстрые unit-тесты (без MuJoCo, API и сети) — 58 тестов
+# 1. Быстрые unit-тесты (без MuJoCo, API и сети) — 160 тестов
 .\.venv\Scripts\pytest.exe -v -m "not mujoco"
 
-# 2. Полный набор тестов (включая 9 реальных MuJoCo-сценариев @ 234b140) — 67 тестов
+# 2. Полный набор тестов (включая 9 реальных MuJoCo-сценариев @ 234b140) — 169 тестов
 .\.venv\Scripts\pytest.exe -v
 
-# 2a. Локальный тестовый стенд (окно симулятора Front/Wrist + окно ввода на 127.0.0.1:8765)
+# 2a. Стенд автоматически читает локальный .env. Переменные консоли приоритетны.
+# Локальный тестовый стенд (окно симулятора Front/Wrist + окно ввода на 127.0.0.1:8765)
 .\.venv\Scripts\python.exe -m demo.server --host 127.0.0.1 --port 8765 --backend oracle
+
+# Стресс-набор оркестратора (100 сценариев)
+.\.venv\Scripts\pytest.exe -v tests/test_adversarial_100.py
 
 # 3. CLI: штатный перенос на seed=0 в MuJoCo с записью журнала
 .\.venv\Scripts\python.exe -m orchestrator.cli --instruction "Move red_cube_01 to left" --backend oracle --seed 0 --trace-out artifacts/traces/seed0_nominal_transfer.jsonl

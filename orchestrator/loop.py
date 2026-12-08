@@ -4,9 +4,11 @@ tools + observe -> resolve/verify -> plan -> (select -> validate -> act -> obser
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -39,8 +41,24 @@ _SAFE_CODE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _ALLOWED_FAULT_SOURCES = frozenset({"injected_adapter_fault", "natural_backend_fault"})
 
 
+_PRIVATE_TRACE_RE = re.compile(r"(?:\bsk-[a-z0-9_-]+|\bdata:image/)", re.IGNORECASE)
+
+
+def _safe_trace_value(value: Any) -> Any:
+    """Remove private-looking strings and non-JSON numbers from projected events."""
+    if isinstance(value, str):
+        return "[redacted]" if _PRIVATE_TRACE_RE.search(value) else value
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {key: _safe_trace_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_safe_trace_value(item) for item in value]
+    return value
+
+
 def _sanitize_code(value: Any, default: str = "UNSPECIFIED") -> str:
-    if isinstance(value, str) and _SAFE_CODE_RE.fullmatch(value):
+    if isinstance(value, str) and _SAFE_CODE_RE.fullmatch(value) and not _PRIVATE_TRACE_RE.search(value):
         return value
     return default
 
@@ -86,7 +104,7 @@ def _compact_observation(obs: dict[str, Any] | None) -> dict[str, Any] | None:
             )
     held_raw = obs.get("held_object_id")
     return {
-        "sim_time_s": float(obs["sim_time_s"]) if isinstance(obs.get("sim_time_s"), (int, float)) else None,
+        "sim_time_s": _safe_trace_value(obs.get("sim_time_s")) if isinstance(obs.get("sim_time_s"), (int, float)) else None,
         "gripper": _sanitize_code(obs.get("gripper"), "missing") if "gripper" in obs else None,
         "held_object_id": _sanitize_code(held_raw, "unknown_obj") if isinstance(held_raw, str) else None,
         "objects": objects_summary,
@@ -96,10 +114,9 @@ def _compact_observation(obs: dict[str, Any] | None) -> dict[str, Any] | None:
 def _extract_observation(result: ToolResult) -> dict[str, Any] | None:
     if not result.success:
         return None
-    if isinstance(result.output, dict) and "objects" in result.output:
-        return result.output
-    if isinstance(result.state_after, dict) and "objects" in result.state_after:
-        return result.state_after
+    for state in (result.output, result.state_after):
+        if isinstance(state, dict) and isinstance(state.get("objects"), list):
+            return state
     return None
 
 
@@ -187,7 +204,7 @@ def _write_trace(trace_path: Path, events: list[dict[str, Any]]) -> None:
     trace_path.parent.mkdir(parents=True, exist_ok=True)
     with trace_path.open("w", encoding="utf-8", newline="\n") as fh:
         for event in events:
-            fh.write(json.dumps(event, ensure_ascii=False) + "\n")
+            fh.write(json.dumps(event, ensure_ascii=False, allow_nan=False) + "\n")
 
 
 def _plan_matches_observation(plan: ExecutionPlan, observation: dict[str, Any], goal: Goal) -> bool:
@@ -245,6 +262,7 @@ def run(
         return (time.monotonic() - start_monotonic) >= limits.timeout_s
 
     def _emit(event: dict[str, Any]) -> None:
+        event = _safe_trace_value(event)
         events.append(event)
         if on_event is not None:
             try:
@@ -255,7 +273,7 @@ def run(
     def _phase(phase: str, step: int = 0, **extra: Any) -> None:
         if on_phase is not None:
             try:
-                on_phase({"run_id": run_id, "event_type": "phase", "phase": phase, "step": step, **extra})
+                on_phase(_safe_trace_value({"run_id": run_id, "event_type": "phase", "phase": phase, "step": step, **extra}))
             except Exception:  # noqa: BLE001
                 pass
 
@@ -277,8 +295,12 @@ def run(
         if active_plan is not None:
             active_plan = ExecutionPlan(
                 version=active_plan.version,
-                goal_summary=active_plan.goal_summary,
-                steps=active_plan.steps,
+                goal_summary=_safe_trace_value(active_plan.goal_summary),
+                steps=tuple(
+                    replace(step, target_object=_safe_trace_value(step.target_object),
+                            destination=_safe_trace_value(step.destination), rationale=_safe_trace_value(step.rationale))
+                    for step in active_plan.steps
+                ),
                 status="completed" if success else "aborted",
                 note=safe_reason,
             )
@@ -290,6 +312,7 @@ def run(
             recovery_events=recovery_log,
             last_failure=last_failure_analysis,
         )
+        final_report = replace(final_report, explanation=_safe_trace_value(final_report.explanation))
         final_event = {
             **_base_event("final", actions_executed),
             "success": success,
@@ -486,6 +509,8 @@ def run(
                 return _finish(False, "vlm_transport_error")
             except Exception:  # noqa: BLE001
                 planning_ms += (time.monotonic() - t0) * 1000.0
+                if _deadline_exceeded():
+                    return _finish(False, "timeout_exceeded")
                 repair_code = "INVALID_DECISION_FORMAT"
                 decision = None
                 continue
@@ -612,6 +637,10 @@ def run(
         if validated_call.tool == "pick":
             pick_attempts += 1
 
+        safe_status = _sanitize_code(act_res.status, "failed") if act_res else "failed"
+        action_summary = f"{step_num}:{validated_call.tool}"
+        steps_taken_log.append(f"{action_summary}({safe_status})" if act_res else f"{action_summary}->exception")
+
         # Always refresh world state via fresh observe after every action (even on exception).
         _phase("post_observe", step_num, tool_call=validated_call.to_dict(), detail=f"Шаг {step_num}: свежее observe() после действия")
         obs_after, obs_after_exc = _safe_invoke(plugin, "observe", {})
@@ -654,7 +683,6 @@ def run(
         goal_met, last_verify_summary = _evaluate_verify(ver_after, current_obs)
 
         if act_exc is not None or act_res is None:
-            steps_taken_log.append(f"{step_num}:{validated_call.tool}->exception")
             _emit({
                 **_base_event("step", step_num),
                 "input_obs_seq": input_obs_seq,
@@ -675,7 +703,6 @@ def run(
                 return _finish(True, "goal_satisfied")
             return _finish(False, "action_execution_error")
 
-        safe_status = _sanitize_code(act_res.status, "failed")
         err_dict = _safe_error_dict(act_res.error)
         failure_diag: FailureAnalysis | None = None
         if not act_res.success:
@@ -704,10 +731,6 @@ def run(
                     status="active",
                     note=active_plan.note,
                 )
-
-        steps_taken_log.append(
-            f"{step_num}:{validated_call.tool}({safe_status})"
-        )
 
         step_event = {
             **_base_event("step", step_num),

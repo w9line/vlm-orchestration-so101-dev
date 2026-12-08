@@ -8,7 +8,7 @@ from typing import Any, Sequence
 
 from .contracts import Goal, PINNED_ORACLE_BACKEND_SHA, RunLimits
 from .goal_resolver import build_transfer_goal, resolve_goal_from_observation
-from .loop import run
+from .loop import _extract_observation, _safe_invoke, run
 from .planners.deterministic import DeterministicPlanner
 from .planners.vlm import VLMConfig, VLMPlanner
 
@@ -122,8 +122,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         # Ground instruction against live initial observation (no static blind guessing).
-        obs_res = plugin.invoke_tool("observe", {})
-        if not obs_res.success or not isinstance(obs_res.output, dict):
+        obs_res, _ = _safe_invoke(plugin, "observe", {})
+        observation = _extract_observation(obs_res) if obs_res is not None else None
+        if observation is None:
             payload = {
                 "success": False,
                 "reason": "backend_unavailable",
@@ -136,7 +137,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         resolution = resolve_goal_from_observation(
             args.instruction,
-            obs_res.output,
+            observation,
             scenario=args.scenario,
         )
         if resolution.goal is None:

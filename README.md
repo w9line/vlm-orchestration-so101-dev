@@ -19,7 +19,7 @@ VLM-ready bounded agent loop and swappable plugin adapters for the SO-101 manipu
 
 ## Tech Stack
 - Python `>=3.12` (verified on `3.12.10` / Windows)
-- `pytest` (fast offline unit suite: **58/58 passed**)
+- `pytest` (fast offline unit suite: **160/160 passed**)
 - `so101-oracle-backend` @ `234b140` + `mujoco 4.1.0` (full suite including 8 MuJoCo scenarios: **66/66 passed**)
 
 ## Getting Started (Windows PowerShell)
@@ -67,7 +67,9 @@ Run the full test suite and CLI scenarios:
 ```
 
 ## Configuration (Live VLM)
-Copy `.env.example` to `.env` (never commit `.env` or API keys) or export environment variables locally:
+Copy .env.example to .env in the repository root and fill MTR_API_KEY or ROUTERAI_API_KEY. The demo server reads .env at startup and keeps values already set in the shell. Restart the server after changing the file. On Windows only one server can bind to the same loopback port. If 8765 is already in use, stop the old server or choose another --port and open the matching URL. Run the independent 100-case regression suite with `.\.venv\Scripts\pytest.exe -v tests/test_adversarial_100.py`.
+
+The CLI smoke runner reads exported environment variables:
 
 ```powershell
 # RouterAI (Gemini 3.1 Flash-Lite — primary VLM planner)

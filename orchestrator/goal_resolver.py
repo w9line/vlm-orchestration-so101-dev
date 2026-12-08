@@ -88,7 +88,7 @@ def resolve_goal_from_observation(
             explanation="Empty instruction: cannot determine target object or destination.",
         )
 
-    text = re.sub(r"\s+", " ", raw.lower())
+    text = re.sub(r"\s+", " ", raw.lower().replace("’", "'"))
     for neg in _NEGATION_PATTERNS:
         if re.search(neg, text):
             return GoalResolution(
