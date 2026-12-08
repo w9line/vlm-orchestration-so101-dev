@@ -23,15 +23,24 @@ from orchestrator.loop import run as run_orchestrator_loop
 from orchestrator.planners.deterministic import DeterministicPlanner
 from orchestrator.planners.vlm import (
     DEFAULT_ROUTERAI_MODEL,
+    DEFAULT_ROUTERAI_URL,
     VLMConfig,
     VLMPlanner,
     encode_rgb8_base64_to_png_bytes,
 )
+from orchestrator.roles import (
+    ALL_ROLES,
+    RoleRoute,
+    RoleRoutingConfig,
+    VLMRoleClient,
+    WorkflowLimits,
+)
+from orchestrator.workflow import run_workflow
 
 _INDEX_HTML_PATH = Path(__file__).with_name("index.html")
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 _VALID_CAMERAS = ("front", "wrist")
-_VALID_PLANNER_MODES = ("deterministic", "vlm")
+_VALID_PLANNER_MODES = ("vlm_roles", "vlm", "deterministic")
 _VALID_FAULT_MODES = ("none", "grasp_failed", "object_lost")
 _VALID_FRAME_MODES = ("none", "front", "wrist")
 _VALID_BACKENDS = ("oracle", "mock")
@@ -64,6 +73,39 @@ def load_local_env(path: Path) -> None:
             value = value[1:-1]
         if value and not any(alias in inherited for alias in _LOCAL_ENV_ALIASES.get(name, ())):
             os.environ.setdefault(name, value)
+
+
+def _summarize_vlm_calls(entries: list[dict[str, Any]]) -> dict[str, Any]:
+    http_requests = len(entries)
+    format_repairs = sum(
+        1
+        for item in entries
+        if bool(item.get("is_repair"))
+        or int(item.get("attempt", 1)) > 1
+        or int(item.get("format_repairs", 0)) > 0
+    )
+    total_tokens = 0
+    partial_cost = 0.0
+    known_cost_calls = 0
+    for item in entries:
+        u = item.get("usage") if isinstance(item, dict) else None
+        if isinstance(u, dict):
+            if isinstance(u.get("total_tokens"), int):
+                total_tokens += int(u["total_tokens"])
+            raw_cost = u.get("cost")
+            if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool):
+                partial_cost += float(raw_cost)
+                known_cost_calls += 1
+    cost_known = http_requests > 0 and known_cost_calls == http_requests
+    reported = round(partial_cost, 6)
+    return {
+        "http_requests": http_requests,
+        "format_repairs": format_repairs,
+        "total_tokens": total_tokens,
+        "cost_rub": reported if cost_known else None,
+        "reported_cost_rub": reported,
+        "cost_known": cost_known,
+    }
 
 
 def _vlm_key_configured() -> bool:
@@ -284,7 +326,8 @@ class DemoSessionManager:
                 "active_run_id": self._busy_run_id,
                 "default_backend": self._default_backend,
                 "backend_sha": PINNED_ORACLE_BACKEND_SHA,
-                "vlm_model": DEFAULT_ROUTERAI_MODEL,
+                "vlm_model": os.getenv("ROUTERAI_MODEL") or os.getenv("MTR_MODEL") or DEFAULT_ROUTERAI_MODEL,
+                "vlm_base_url": os.getenv("ROUTERAI_BASE_URL") or os.getenv("MTR_BASE_URL") or DEFAULT_ROUTERAI_URL,
                 "vlm_key_configured": _vlm_key_configured(),
             }
 
@@ -332,7 +375,7 @@ class DemoSessionManager:
             raise ValueError("instruction must be a non-empty string")
         instruction = instruction.strip()
 
-        planner_mode = payload.get("planner_mode", "deterministic")
+        planner_mode = payload.get("planner_mode", "vlm_roles")
         if planner_mode not in _VALID_PLANNER_MODES:
             raise ValueError(f"planner_mode must be one of {_VALID_PLANNER_MODES}")
 
@@ -353,7 +396,7 @@ class DemoSessionManager:
 
         frame_mode = payload.get("frame_mode")
         if frame_mode is None:
-            frame_mode = "front" if planner_mode == "vlm" else "none"
+            frame_mode = "front" if planner_mode in {"vlm", "vlm_roles"} else "none"
         if frame_mode not in _VALID_FRAME_MODES:
             raise ValueError(f"frame_mode must be one of {_VALID_FRAME_MODES}")
 
@@ -367,7 +410,7 @@ class DemoSessionManager:
             raise ValueError("playback_speed must be in [0.0, 10.0] (0=instant, 1.0=real-time)")
         playback_speed = float(playback_speed)
 
-        max_actions = payload.get("max_actions", 6)
+        max_actions = payload.get("max_actions", 8)
         max_pick_attempts = payload.get("max_pick_attempts", 2)
         default_timeout = 240.0 if playback_speed > 0 else 120.0
         timeout_s = payload.get("timeout_s", default_timeout)
@@ -378,10 +421,34 @@ class DemoSessionManager:
         if not isinstance(timeout_s, (int, float)) or isinstance(timeout_s, bool) or timeout_s <= 0 or timeout_s > 600:
             raise ValueError("timeout_s must be in (0, 600]")
 
-        if planner_mode == "vlm" and self._planner_factory is None and not _vlm_key_configured():
-            raise ValueError("MTR_API_KEY (or ROUTERAI_API_KEY) is not configured on server for VLM mode")
+        raw_api_key = payload.get("api_key")
+        if raw_api_key is not None and not isinstance(raw_api_key, str):
+            raise ValueError("api_key must be a string")
+        runtime_api_key = raw_api_key.strip() if isinstance(raw_api_key, str) and raw_api_key.strip() else None
+
+        raw_base_url = payload.get("vlm_base_url")
+        if raw_base_url is not None and not isinstance(raw_base_url, str):
+            raise ValueError("vlm_base_url must be a string")
+        runtime_base_url = (
+            raw_base_url.strip().rstrip("/") if isinstance(raw_base_url, str) and raw_base_url.strip() else None
+        )
+        if runtime_base_url is not None and not (
+            runtime_base_url.startswith("https://") or runtime_base_url.startswith("http://")
+        ):
+            raise ValueError("vlm_base_url must start with http:// or https://")
+
+        raw_model = payload.get("vlm_model")
+        if raw_model is not None and not isinstance(raw_model, str):
+            raise ValueError("vlm_model must be a string")
+        runtime_model = raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else None
+
+        is_vlm_mode = planner_mode in {"vlm", "vlm_roles"}
+        has_any_key = bool(runtime_api_key or _vlm_key_configured())
+        if is_vlm_mode and self._planner_factory is None and not has_any_key:
+            raise ValueError("Задайте API-ключ VLM в форме стенда (или через ROUTERAI_API_KEY / .env)")
 
         run_id = uuid.uuid4().hex[:12]
+        # Never persist raw API keys inside state.params or SSE/JSONL outputs.
         params = {
             "instruction": instruction,
             "planner_mode": planner_mode,
@@ -395,6 +462,9 @@ class DemoSessionManager:
             "max_actions": max_actions,
             "max_pick_attempts": max_pick_attempts,
             "timeout_s": float(timeout_s),
+            "vlm_model": runtime_model or os.getenv("ROUTERAI_MODEL") or os.getenv("MTR_MODEL") or DEFAULT_ROUTERAI_MODEL,
+            "vlm_base_url": runtime_base_url or os.getenv("ROUTERAI_BASE_URL") or os.getenv("MTR_BASE_URL") or DEFAULT_ROUTERAI_URL,
+            "key_source": "form" if runtime_api_key else ("env" if _vlm_key_configured() else "factory"),
         }
         state = DemoRunState(run_id=run_id, params=params)
 
@@ -412,7 +482,7 @@ class DemoSessionManager:
 
         worker = threading.Thread(
             target=self._run_episode_worker,
-            args=(state,),
+            args=(state, runtime_api_key, runtime_base_url, runtime_model),
             name=f"so101-demo-{run_id}",
             daemon=True,
         )
@@ -423,7 +493,13 @@ class DemoSessionManager:
         if speed > 0:
             time.sleep(min(0.9, base_seconds / speed))
 
-    def _run_episode_worker(self, state: DemoRunState) -> None:
+    def _run_episode_worker(
+        self,
+        state: DemoRunState,
+        runtime_api_key: str | None = None,
+        runtime_base_url: str | None = None,
+        runtime_model: str | None = None,
+    ) -> None:
         params = state.params
         speed = float(params["playback_speed"])
         t0 = time.monotonic()
@@ -477,6 +553,118 @@ class DemoSessionManager:
 
                 initial_frames = _capture_cameras(plugin, compress_level=1)
                 seq0 = state.record_frames(initial_frames)
+
+                clock_helper = _RealtimeClockHelper(plugin, state, speed)
+
+                def _fetch_frame(camera: str) -> dict[str, Any] | None:
+                    res = plugin.invoke_tool("get_frame", {"camera": camera})
+                    return res.output if res.success else None
+
+                def _on_phase(phase_ev: dict[str, Any]) -> None:
+                    ev_copy = dict(phase_ev)
+                    ev_copy["demo_run_id"] = state.run_id
+                    phase_name = ev_copy.get("phase")
+                    if phase_name == "executing":
+                        tc = ev_copy.get("tool_call") or {}
+                        clock_helper.reset_segment(int(ev_copy.get("step", 0)), tc.get("tool"))
+                    state.append_event(ev_copy)
+
+                    if speed > 0:
+                        if phase_name == "planning" and params["planner_mode"] == "deterministic":
+                            self._beat(speed, 0.35)
+                        elif phase_name == "validating":
+                            self._beat(speed, 0.20)
+                        elif phase_name == "analyzing":
+                            self._beat(speed, 0.70)
+                        elif phase_name in {"post_observe", "post_verify"}:
+                            self._beat(speed, 0.25)
+
+                if params["planner_mode"] == "vlm_roles":
+                    state.append_event(
+                        {
+                            "run_id": state.run_id,
+                            "event_type": "goal_resolved",
+                            "step": 0,
+                            "instruction": params["instruction"],
+                            "planner_mode": params["planner_mode"],
+                            "fault_mode": params["fault_mode"],
+                            "fault_source": fault_source,
+                            "synthetic_fault": params["synthetic_fault"],
+                            "seed": params["seed"],
+                            "backend": params["backend"],
+                            "backend_sha": backend_sha,
+                            "playback_speed": speed,
+                            "goal": None,
+                            "reason": "role_decompose_pending",
+                            "explanation": "Декомпозиция цели выполняется ролью 1 (decompose).",
+                            "candidates": [],
+                            "observation": _compact_scene_state(obs_res.output),
+                            "frame_seq": seq0,
+                            "cameras": sorted(initial_frames.keys()),
+                        }
+                    )
+                    if self._planner_factory is not None:
+                        decider = self._planner_factory("vlm_roles", params["frame_mode"], plugin)
+                    else:
+                        if runtime_api_key or runtime_base_url or runtime_model:
+                            effective_key = runtime_api_key or os.getenv("ROUTERAI_API_KEY") or os.getenv("MTR_API_KEY")
+                            base_url = params["vlm_base_url"].rstrip("/")
+                            model_id = params["vlm_model"]
+                            routes = {
+                                role: RoleRoute(
+                                    role=role,
+                                    base_url=base_url,
+                                    model=model_id,
+                                    api_key=effective_key,
+                                    auth_mode="bearer" if effective_key else "none",
+                                    frame_mode=params["frame_mode"] if role == "step_verify" else "none",
+                                    timeout_s=min(60.0, params["timeout_s"]),
+                                )
+                                for role in ALL_ROLES
+                            }
+                            routing = RoleRoutingConfig(routes=routes)
+                        else:
+                            routing = RoleRoutingConfig.from_env(
+                                profile="routerai",
+                                timeout_s=min(60.0, params["timeout_s"]),
+                            ).with_override("step_verify", frame_mode=params["frame_mode"])
+                        decider = VLMRoleClient(routing, frame_provider=_fetch_frame)
+
+                    wf_limits = WorkflowLimits(
+                        max_actions=params["max_actions"],
+                        max_pick_attempts_per_goal=params["max_pick_attempts"],
+                        timeout_s=params["timeout_s"],
+                    )
+
+                    def _on_wf_event(ev: dict[str, Any]) -> None:
+                        ev_copy = dict(ev)
+                        ev_copy["demo_run_id"] = state.run_id
+                        ev_copy["synthetic_fault"] = params["synthetic_fault"]
+                        if ev_copy.get("event_type") in {"initial_check", "step", "final"}:
+                            captured = _capture_cameras(plugin, compress_level=1)
+                            fseq = state.record_frames(captured)
+                            if fseq is not None:
+                                ev_copy["frame_seq"] = fseq
+                                ev_copy["cameras"] = sorted(captured.keys())
+                            elif state.frame_seq >= 0:
+                                ev_copy["frame_seq"] = state.frame_seq
+                        if ev_copy.get("event_type") == "final" and hasattr(decider, "call_history"):
+                            ev_copy["vlm_stats"] = _summarize_vlm_calls(decider.call_history)
+                        state.append_event(ev_copy)
+
+                    run_workflow(
+                        instruction=params["instruction"],
+                        decider=decider,
+                        plugin=plugin,
+                        limits=wf_limits,
+                        seed=params["seed"],
+                        scenario="tabletop",
+                        backend_sha=backend_sha,
+                        fault_source=fault_source,
+                        on_event=_on_wf_event,
+                        on_phase=_on_phase,
+                    )
+                    return
 
                 resolution = resolve_goal_from_observation(
                     params["instruction"],
@@ -542,15 +730,22 @@ class DemoSessionManager:
                 if self._planner_factory is not None:
                     planner = self._planner_factory(params["planner_mode"], params["frame_mode"], plugin)
                 elif params["planner_mode"] == "vlm":
-                    vlm_cfg = VLMConfig.from_env(
-                        profile="routerai",
-                        frame_mode=params["frame_mode"],
-                        timeout_s=min(60.0, params["timeout_s"]),
-                    )
-
-                    def _fetch_frame(camera: str) -> dict[str, Any] | None:
-                        res = plugin.invoke_tool("get_frame", {"camera": camera})
-                        return res.output if res.success else None
+                    if runtime_api_key or runtime_base_url or runtime_model:
+                        effective_key = runtime_api_key or os.getenv("ROUTERAI_API_KEY") or os.getenv("MTR_API_KEY")
+                        vlm_cfg = VLMConfig(
+                            base_url=params["vlm_base_url"].rstrip("/"),
+                            model=params["vlm_model"],
+                            api_key=effective_key,
+                            auth_mode="bearer" if effective_key else "none",
+                            frame_mode=params["frame_mode"],
+                            timeout_s=min(60.0, params["timeout_s"]),
+                        )
+                    else:
+                        vlm_cfg = VLMConfig.from_env(
+                            profile="routerai",
+                            frame_mode=params["frame_mode"],
+                            timeout_s=min(60.0, params["timeout_s"]),
+                        )
 
                     planner = VLMPlanner(
                         vlm_cfg,
@@ -558,27 +753,6 @@ class DemoSessionManager:
                     )
                 else:
                     planner = DeterministicPlanner()
-
-                clock_helper = _RealtimeClockHelper(plugin, state, speed)
-
-                def _on_phase(phase_ev: dict[str, Any]) -> None:
-                    ev_copy = dict(phase_ev)
-                    ev_copy["demo_run_id"] = state.run_id
-                    phase_name = ev_copy.get("phase")
-                    if phase_name == "executing":
-                        tc = ev_copy.get("tool_call") or {}
-                        clock_helper.reset_segment(int(ev_copy.get("step", 0)), tc.get("tool"))
-                    state.append_event(ev_copy)
-
-                    if speed > 0:
-                        if phase_name == "planning" and params["planner_mode"] == "deterministic":
-                            self._beat(speed, 0.35)
-                        elif phase_name == "validating":
-                            self._beat(speed, 0.20)
-                        elif phase_name == "analyzing":
-                            self._beat(speed, 0.70)
-                        elif phase_name in {"post_observe", "post_verify"}:
-                            self._beat(speed, 0.25)
 
                 def _on_loop_event(ev: dict[str, Any]) -> None:
                     ev_copy = dict(ev)
@@ -592,6 +766,8 @@ class DemoSessionManager:
                             ev_copy["cameras"] = sorted(captured.keys())
                         elif state.frame_seq >= 0:
                             ev_copy["frame_seq"] = state.frame_seq
+                    if ev_copy.get("event_type") == "final" and hasattr(planner, "call_history"):
+                        ev_copy["vlm_stats"] = _summarize_vlm_calls(planner.call_history)
                     state.append_event(ev_copy)
                     if speed > 0 and ev_copy.get("event_type") in {"plan_created", "plan_updated"}:
                         self._beat(speed, 0.35)

@@ -359,7 +359,7 @@
       margin-bottom: 5px;
     }
 
-    textarea, input[type="text"], input[type="number"], select {
+    textarea, input[type="text"], input[type="password"], input[type="number"], select {
       width: 100%;
       background: #0d121b;
       color: var(--text);
@@ -536,32 +536,31 @@
 <body>
   <header class="topbar">
     <div class="brand">
-      <span>SO-101 · Тестовый стенд оркестратора</span>
-      <span class="pill accent">v0.3 · MuJoCo</span>
+      <span>SO-101 · Live-стенд оркестратора (без записей)</span>
+      <span class="pill accent">Real-Time · MuJoCo + VLM</span>
       <span class="pill" id="backendShaPill">sha: —</span>
     </div>
     <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
-      <span class="pill" id="vlmKeyPill">VLM ключ: проверка…</span>
+      <span class="pill" id="vlmKeyPill">API-ключ: проверка…</span>
       <span class="pill ok" id="serverStatePill"><span class="dot"></span><span>Симулятор свободен</span></span>
     </div>
   </header>
 
   <main class="workspace">
-    <!-- ЛЕВАЯ ПАНЕЛЬ: ОКНО СИМУЛЯТОРА -->
+    <!-- ЛЕВАЯ ПАНЕЛЬ: ОКНО СИМУЛЯТОРА (ТОЛЬКО LIVE) -->
     <section>
       <div class="card">
         <div class="card-header">
-          <h2 class="card-title">Окно симулятора · Front &amp; Wrist</h2>
+          <h2 class="card-title">Живой поток MuJoCo · Front &amp; Wrist</h2>
           <div style="display:flex; gap:8px; align-items:center;">
-            <span class="pill" id="frameModeBadge">Режим: Preview</span>
-            <button type="button" class="btn-ghost" id="backToLiveBtn" style="display:none;">К финалу / Live</button>
+            <span class="pill accent" id="frameModeBadge">Live · 1.0×</span>
           </div>
         </div>
 
         <div class="cameras-grid">
           <div class="cam-box">
             <div class="cam-label">
-              <span>CAM · FRONT</span>
+              <span>CAM · FRONT (Live)</span>
               <span id="frontSeqLabel">seed=0</span>
             </div>
             <div class="cam-frame-wrap">
@@ -572,32 +571,13 @@
 
           <div class="cam-box">
             <div class="cam-label">
-              <span>CAM · WRIST</span>
+              <span>CAM · WRIST (Live)</span>
               <span id="wristSeqLabel">seed=0</span>
             </div>
             <div class="cam-frame-wrap">
               <img id="wristCamImg" alt="Wrist MuJoCo camera" />
               <div class="cam-placeholder" id="wristPlaceholder" style="display:none;">Кадр недоступен</div>
             </div>
-          </div>
-        </div>
-
-        <!-- Видео-проигрыватель сохранённого эпизода -->
-        <div class="player-bar" id="playerBar" style="display:none;">
-          <div class="player-controls">
-            <button type="button" class="btn-ghost" id="playPauseBtn">▶ Повтор</button>
-            <button type="button" class="btn-ghost" id="prevFrameBtn">◀</button>
-            <input type="range" id="frameScrubber" min="0" max="0" value="0" />
-            <button type="button" class="btn-ghost" id="nextFrameBtn">▶</button>
-            <select id="replaySpeedSelect" style="width:auto; padding:4px 8px; font-size:12px;">
-              <option value="0.5">0.5×</option>
-              <option value="1" selected>1×</option>
-              <option value="2">2×</option>
-            </select>
-          </div>
-          <div class="player-meta">
-            <span id="playerCounter">Кадр 0 / 0</span>
-            <span id="playerContext">—</span>
           </div>
         </div>
 
@@ -620,13 +600,26 @@
           </div>
         </div>
 
-        <div class="frame-strip" id="frameStrip"></div>
+        <div class="telemetry-bar" style="margin-top:8px; grid-template-columns: repeat(3, 1fr);">
+          <div class="metric">
+            <div class="k">HTTP-запросы VLM</div>
+            <div class="v" id="telHttpReq">0</div>
+          </div>
+          <div class="metric">
+            <div class="k">Стоимость (₽)</div>
+            <div class="v" id="telCostRub">0.0000 ₽</div>
+          </div>
+          <div class="metric">
+            <div class="k">Ремонт JSON</div>
+            <div class="v" id="telRepairs">0</div>
+          </div>
+        </div>
       </div>
 
       <div class="card">
         <div class="card-header">
           <h2 class="card-title">Состояние сцены (observe)</h2>
-          <span class="muted mono" id="sceneRunTag" style="font-size:12px;">initial preview</span>
+          <span class="muted mono" id="sceneRunTag" style="font-size:12px;">live preview</span>
         </div>
         <table class="objects-table">
           <thead>
@@ -645,68 +638,79 @@
       </div>
     </section>
 
-    <!-- ПРАВАЯ ПАНЕЛЬ: ОКНО ВВОДА И ЦИКЛА -->
+    <!-- ПРАВАЯ ПАНЕЛЬ: ОКНО ВВОДА И РЕАЛЬНОГО ЦИКЛА -->
     <section>
       <div class="card">
         <div class="card-header">
-          <h2 class="card-title">Окно ввода и запуска</h2>
-          <span class="muted mono" style="font-size:11px;">127.0.0.1 · single worker</span>
+          <h2 class="card-title">Окно запуска (Только Real-Time VLM + MuJoCo)</h2>
+          <span class="muted mono" style="font-size:11px;">127.0.0.1 · без записей и заглушек</span>
         </div>
 
         <form id="runForm">
           <label class="field-label" for="instructionInput">Команда манипулятору (RU / EN)</label>
-          <textarea id="instructionInput" rows="2" placeholder="Например: Перенеси красный кубик в левую зону">Перенеси красный кубик в левую зону</textarea>
+          <textarea id="instructionInput" rows="2" placeholder="Например: Перенеси красный кубик в левую зону">Move red_cube_01 to left</textarea>
 
           <div class="presets">
-            <button type="button" class="preset-btn" data-cmd="Перенеси красный кубик в левую зону">Красный → Left</button>
-            <button type="button" class="preset-btn" data-cmd="Перенеси жёлтый кубик в правую зону">Жёлтый → Right</button>
-            <button type="button" class="preset-btn" data-cmd="Перенеси синий кубик в центр">Синий → Center</button>
+            <button type="button" class="preset-btn" data-cmd="Move red_cube_01 to left">Красный → Left</button>
+            <button type="button" class="preset-btn" data-cmd="Move yellow_cube_01 to right">Жёлтый → Right</button>
+            <button type="button" class="preset-btn" data-cmd="Move red_cube_01 to left, then yellow_cube_01 to right">Два кубика по порядку</button>
             <button type="button" class="preset-btn" data-cmd="Возьми синий кубик">Неполная цель</button>
             <button type="button" class="preset-btn" data-cmd="Не трогай красный кубик">Отказ (отрицание)</button>
           </div>
 
+          <div style="margin-bottom:10px;">
+            <label class="field-label" for="apiKeyInput">API-ключ VLM (в памяти текущей вкладки, в логи не пишется)</label>
+            <input id="apiKeyInput" type="password" autocomplete="off" placeholder="sk-... (оставьте пустым, если ключ уже задан на сервере / в .env)" />
+          </div>
+
+          <div class="controls-grid" style="margin-bottom:10px;">
+            <div>
+              <label class="field-label" for="vlmModelInput">Модель VLM</label>
+              <input id="vlmModelInput" type="text" value="google/gemini-3.1-flash-lite" />
+            </div>
+            <div>
+              <label class="field-label" for="vlmBaseUrlInput">Base URL провайдера</label>
+              <input id="vlmBaseUrlInput" type="text" value="https://routerai.ru/api/v1" />
+            </div>
+          </div>
+
           <div class="controls-grid">
             <div>
-              <label class="field-label" for="plannerSelect">Планировщик</label>
+              <label class="field-label" for="plannerSelect">Режим оркестратора (VLM)</label>
               <select id="plannerSelect">
-                <option value="deterministic">Deterministic (офлайн / бейзлайн)</option>
-                <option value="vlm">VLM · Gemini 3.1 Flash-Lite (RouterAI)</option>
+                <option value="vlm_roles" selected>VLM · 6 ролей (две петли, реальный API)</option>
+                <option value="vlm">VLM · 1 роль (Single Loop, реальный API)</option>
               </select>
             </div>
             <div>
-              <label class="field-label" for="faultSelect">Сценарий сбоя</label>
+              <label class="field-label" for="faultSelect">Сценарий физики / сбоя</label>
               <select id="faultSelect">
-                <option value="none">Штатный прогон (без инъекции)</option>
-                <option value="grasp_failed">Искусств. сбой: GRASP_FAILED (1-й pick)</option>
-                <option value="object_lost">Искусств. сбой: OBJECT_LOST (перенос)</option>
+                <option value="none" selected>Реальный MuJoCo (без синтетики)</option>
+                <option value="grasp_failed">Стресс-тест: GRASP_FAILED (1-й pick)</option>
+                <option value="object_lost">Стресс-тест: OBJECT_LOST (перенос)</option>
               </select>
             </div>
           </div>
 
           <div class="controls-grid-4">
             <div>
-              <label class="field-label" for="speedSelect">Скорость</label>
+              <label class="field-label" for="speedSelect">Темп симулятора</label>
               <select id="speedSelect">
-                <option value="0.5">0.5× (медленно)</option>
-                <option value="1" selected>1.0× (реальная)</option>
-                <option value="2">2.0× (быстрее)</option>
-                <option value="0">Max (мгновенно)</option>
+                <option value="1" selected>1.0× (реальное время)</option>
+                <option value="0.5">0.5× (замедленно)</option>
               </select>
             </div>
             <div>
-              <label class="field-label" for="frameModeSelect">Кадр VLM</label>
+              <label class="field-label" for="frameModeSelect">Кадр для VLM</label>
               <select id="frameModeSelect">
-                <option value="front">front</option>
-                <option value="wrist">wrist</option>
-                <option value="none">none</option>
+                <option value="front" selected>front (PNG)</option>
+                <option value="wrist">wrist (PNG)</option>
+                <option value="none">none (без кадра)</option>
               </select>
             </div>
             <div>
-              <label class="field-label" for="backendSelect">Бэкенд</label>
-              <select id="backendSelect">
-                <option value="oracle">MuJoCo Oracle</option>
-                <option value="mock">Mock stub</option>
-              </select>
+              <label class="field-label" for="backendDisplay">Симулятор</label>
+              <input id="backendDisplay" type="text" value="MuJoCo Oracle" readonly style="color:#8cb7ff;" />
             </div>
             <div>
               <label class="field-label" for="seedInput">Seed</label>
@@ -719,13 +723,13 @@
           </div>
 
           <div class="run-row">
-            <span class="muted" id="statusHint" style="font-size:12px;">Готово к запуску</span>
-            <button type="submit" class="btn-primary" id="runBtn">Запустить эпизод</button>
+            <span class="muted" id="statusHint" style="font-size:12px;">Готово к реальному запуску</span>
+            <button type="submit" class="btn-primary" id="runBtn">Запустить в реальном времени</button>
           </div>
         </form>
       </div>
 
-      <!-- Живая схема цикла Миро -->
+      <!-- Живая схема цикла -->
       <div class="card">
         <div class="card-header">
           <h2 class="card-title">Что оркестратор делает прямо сейчас</h2>
@@ -733,16 +737,16 @@
         </div>
         <div class="pipeline-stages" id="pipelineStages">
           <div class="stage-box" data-stage="catalog">1. list_tools</div>
-          <div class="stage-box" data-stage="observe">2. observe &amp; Цель</div>
+          <div class="stage-box" data-stage="observe">2. observe / decompose</div>
           <div class="stage-box" data-stage="initial_verify">3. Нач. verify</div>
-          <div class="stage-box" data-stage="planning">4. Planner.choose</div>
+          <div class="stage-box" data-stage="planning">4. tool_plan / choose</div>
           <div class="stage-box" data-stage="validating">5. Валидация</div>
           <div class="stage-box" data-stage="executing">6. Движение MuJoCo</div>
-          <div class="stage-box" data-stage="post_obs_ver">7. Observe &amp; Verify</div>
-          <div class="stage-box" data-stage="analyzing">8. FailureAnalyzer</div>
+          <div class="stage-box" data-stage="post_obs_ver">7. step_verify (PNG)</div>
+          <div class="stage-box" data-stage="analyzing">8. recovery / verify</div>
           <div class="stage-box" data-stage="final">9. FinalReport</div>
         </div>
-        <div class="phase-banner" id="phaseBanner">Нажмите «Запустить эпизод», чтобы увидеть весь цикл в реальном времени.</div>
+        <div class="phase-banner" id="phaseBanner">Введите API-ключ (или проверьте .env) и запустите живой прогон в MuJoCo.</div>
       </div>
 
       <div class="card" id="reportCard" style="display:none;">
@@ -764,21 +768,21 @@
 
       <div class="card">
         <div class="card-header">
-          <h2 class="card-title">Активный план (ExecutionPlan)</h2>
+          <h2 class="card-title">Активный план</h2>
           <span class="pill" id="planStatusPill">нет плана</span>
         </div>
         <div class="plan-steps" id="planSteps">
-          <div class="muted" style="font-size:12px;">План появится после привязки цели к сцене.</div>
+          <div class="muted" style="font-size:12px;">План появится после декомпозиции цели.</div>
         </div>
       </div>
 
       <div class="card">
         <div class="card-header">
-          <h2 class="card-title">Таймлайн шагов и восстановления</h2>
+          <h2 class="card-title">Живой журнал ролей и шагов (без записей)</h2>
           <span class="mono muted" id="timelineCount" style="font-size:12px;">0 событий</span>
         </div>
         <div class="timeline" id="timeline">
-          <div class="muted" style="font-size:12px;">Здесь появятся все события цикла по порядку.</div>
+          <div class="muted" style="font-size:12px;">Здесь появятся живые вызовы ролей VLM и шаги MuJoCo.</div>
         </div>
       </div>
     </section>
@@ -789,19 +793,16 @@
       const $ = (id) => document.getElementById(id);
 
       let activeRunId = null;
-      let viewingRunId = null;
       let activeEs = null;
       let currentBusy = false;
-
-      // Live & Replay frame state
-      let allFrames = [];      // [{seq, sim_time_s, label}]
-      let milestoneSeqs = [];  // [{seq, label, kind}]
-      let currentFrameIdx = -1;
-      let followLive = true;
-      let replayTimer = null;
+      let serverHasKey = false;
       let eventCount = 0;
+      let liveHttpCount = 0;
+      let liveCostRub = 0.0;
+      let liveCostUnknown = false;
+      let liveRepairCount = 0;
 
-      // Smooth double-buffered loader for front & wrist cameras
+      // Smooth double-buffered loader for live front & wrist cameras
       const camLoaders = {
         front: { loading: false, pendingUrl: null, pendingLabel: null },
         wrist: { loading: false, pendingUrl: null, pendingLabel: null },
@@ -820,8 +821,11 @@
         tool_catalog: "catalog",
         observing: "observe",
         goal_resolved: "observe",
+        role_decompose: "observe",
+        task_plan_accepted: "observe",
         initial_verify: "initial_verify",
         initial_check: "initial_verify",
+        role_tool_plan: "planning",
         plan_created: "planning",
         plan_updated: "planning",
         planning: "planning",
@@ -829,7 +833,11 @@
         executing: "executing",
         post_observe: "post_obs_ver",
         post_verify: "post_obs_ver",
+        role_step_verify: "post_obs_ver",
         analyzing: "analyzing",
+        role_recovery: "analyzing",
+        role_subtask_verify: "analyzing",
+        role_mission_verify: "analyzing",
         final: "final",
       };
 
@@ -952,27 +960,27 @@
         loadCamSmooth("wrist", wristUrl, label);
       }
 
+      function updateVlmMeters() {
+        $("telHttpReq").textContent = String(liveHttpCount);
+        $("telRepairs").textContent = String(liveRepairCount);
+        $("telCostRub").textContent = liveCostUnknown
+          ? `${liveCostRub.toFixed(4)} ₽ (неполн.)`
+          : `${liveCostRub.toFixed(4)} ₽`;
+      }
+
       function loadPreview() {
         if (currentBusy) return;
-        stopReplay();
         const seed = Number($("seedInput").value || 0);
-        const backend = $("backendSelect").value;
         const stamp = Date.now();
 
-        if (backend === "mock") {
-          showFrameImages(null, null, `mock seed=${seed}`);
-        } else {
-          showFrameImages(
-            `/api/preview?seed=${seed}&backend=${backend}&camera=front&t=${stamp}`,
-            `/api/preview?seed=${seed}&backend=${backend}&camera=wrist&t=${stamp}`,
-            `preview seed=${seed}`
-          );
-        }
-        $("frameModeBadge").textContent = "Режим: Preview";
-        $("backToLiveBtn").style.display = "none";
-        $("playerBar").style.display = "none";
+        showFrameImages(
+          `/api/preview?seed=${seed}&backend=oracle&camera=front&t=${stamp}`,
+          `/api/preview?seed=${seed}&backend=oracle&camera=wrist&t=${stamp}`,
+          `preview seed=${seed}`
+        );
+        $("frameModeBadge").textContent = "Preview · MuJoCo";
 
-        fetch(`/api/preview_state?seed=${seed}&backend=${backend}`)
+        fetch(`/api/preview_state?seed=${seed}&backend=oracle`)
           .then((r) => (r.ok ? r.json() : null))
           .then((data) => {
             if (data && data.observation) {
@@ -983,84 +991,15 @@
           .catch(() => {});
       }
 
-      function displayFrameAtIndex(idx, isLiveMode = false) {
-        if (!viewingRunId || idx < 0 || idx >= allFrames.length) return;
-        currentFrameIdx = idx;
-        const f = allFrames[idx];
-        const tStr = f.sim_time_s !== undefined && f.sim_time_s !== null ? `t=${Number(f.sim_time_s).toFixed(2)}s` : `seq=${f.seq}`;
+      function showLiveFrame(runId, seq, simTime, label) {
+        if (!runId || seq === null || seq === undefined) return;
+        const tStr = simTime !== undefined && simTime !== null ? `t=${Number(simTime).toFixed(2)}s` : `seq=${seq}`;
         showFrameImages(
-          `/api/runs/${viewingRunId}/frame/front?seq=${f.seq}`,
-          `/api/runs/${viewingRunId}/frame/wrist?seq=${f.seq}`,
-          `#${f.seq} · ${tStr}`
+          `/api/runs/${runId}/frame/front?seq=${seq}`,
+          `/api/runs/${runId}/frame/wrist?seq=${seq}`,
+          `Live · ${tStr}`
         );
-
-        const scrubber = $("frameScrubber");
-        scrubber.max = Math.max(0, allFrames.length - 1);
-        scrubber.value = idx;
-        $("playerCounter").textContent = `Кадр ${idx + 1} / ${allFrames.length}`;
-        $("playerContext").textContent = `${tStr} · ${f.label}`;
-
-        if (isLiveMode) {
-          $("frameModeBadge").textContent = `Live · ${tStr}`;
-          $("backToLiveBtn").style.display = "none";
-        } else {
-          $("frameModeBadge").textContent = `Просмотр · ${tStr}`;
-          $("backToLiveBtn").style.display = allFrames.length > 0 ? "inline-block" : "none";
-        }
-        renderFrameStrip();
-      }
-
-      function jumpToSeq(seq) {
-        const idx = allFrames.findIndex((f) => f.seq === seq);
-        if (idx >= 0) {
-          followLive = false;
-          stopReplay();
-          displayFrameAtIndex(idx, false);
-        }
-      }
-
-      function stopReplay() {
-        if (replayTimer) {
-          clearInterval(replayTimer);
-          replayTimer = null;
-        }
-        $("playPauseBtn").textContent = "▶ Повтор";
-      }
-
-      function startReplay() {
-        if (!allFrames.length || currentBusy) return;
-        stopReplay();
-        followLive = false;
-        if (currentFrameIdx >= allFrames.length - 1) {
-          displayFrameAtIndex(0, false);
-        }
-        const spd = Number($("replaySpeedSelect").value || 1);
-        const intervalMs = Math.max(40, Math.round(100 / spd));
-        $("playPauseBtn").textContent = "⏸ Пауза";
-        replayTimer = setInterval(() => {
-          if (currentFrameIdx + 1 >= allFrames.length) {
-            stopReplay();
-            return;
-          }
-          displayFrameAtIndex(currentFrameIdx + 1, false);
-        }, intervalMs);
-      }
-
-      function renderFrameStrip() {
-        const strip = $("frameStrip");
-        strip.innerHTML = "";
-        const activeSeq = currentFrameIdx >= 0 && allFrames[currentFrameIdx] ? allFrames[currentFrameIdx].seq : null;
-        for (const item of milestoneSeqs) {
-          const btn = document.createElement("button");
-          btn.type = "button";
-          btn.className = "frame-chip";
-          if (item.seq === activeSeq) btn.classList.add("active");
-          if (item.kind === "failed") btn.classList.add("failed");
-          if (item.kind === "satisfied") btn.classList.add("satisfied");
-          btn.textContent = `#${item.seq} ${item.label}`;
-          btn.onclick = () => jumpToSeq(item.seq);
-          strip.appendChild(btn);
-        }
+        $("frameModeBadge").textContent = `Live · ${tStr} · ${label}`;
       }
 
       function renderObservation(obs, obsSeq) {
@@ -1138,15 +1077,38 @@
           if (ev.goal) {
             cls = "ok";
             title = `Цель привязана: ${ev.goal.target_object} → ${JSON.stringify(ev.goal.destination)}`;
-            if (ev.synthetic_fault) {
-              details = `Режим: ${esc(ev.planner_mode)} · скорость: ${ev.playback_speed}× · ⚠ Искусств. сбой: ${esc(ev.fault_mode)}`;
-            } else {
-              details = `Режим: ${esc(ev.planner_mode)} · скорость: ${ev.playback_speed}× · seed=${ev.seed}`;
-            }
+            details = `Режим: ${esc(ev.planner_mode)} · скорость: ${ev.playback_speed}× · seed=${ev.seed}`;
+          } else if (ev.reason === "role_decompose_pending") {
+            cls = "info";
+            title = `Запуск 6-ролевой VLM на MuJoCo`;
+            details = `seed=${ev.seed} · скорость: ${ev.playback_speed}×` + (ev.synthetic_fault ? ` · ⚠ тест-сбой: ${esc(ev.fault_mode)}` : " · чистая физика");
           } else {
             cls = "warn";
             title = `Цель отклонена до запуска: ${ev.reason}`;
             details = esc(ev.explanation);
+          }
+        } else if (et === "task_plan_accepted") {
+          cls = "ok";
+          const subStr = (ev.subtasks || []).map((s) => `${s.subtask_id}:${s.target_object}->${s.destination?.region}`).join(", ");
+          title = `TaskPlan v${ev.task_plan_version} подтверждён`;
+          details = `Подзадачи: [${esc(subStr)}] · obs_seq=${ev.obs_seq}`;
+        } else if (et === "role_decision") {
+          const isFailed = ev.status === "failed";
+          const hadRepair = (ev.format_repairs || 0) > 0;
+          cls = isFailed ? "failed" : (hadRepair ? "warn" : "info");
+          title = isFailed
+            ? `Роль ${ev.role} → ОТКАЗ (${ev.reason || ev.error_code || "invalid_role_output"})`
+            : `Роль ${ev.role} (${ev.model})`;
+          const u = ev.usage || {};
+          const costPart = typeof u.cost === "number" ? ` · ${u.cost.toFixed(4)} ₽` : "";
+          const repPart = hadRepair ? ` · ремонтов: ${ev.format_repairs}` : "";
+          const framePart = ev.frame_attached ? ` · PNG(${ev.frame_camera})` : "";
+          details = `попыток=${ev.attempts_made ?? 1}${repPart}${framePart} · ${ev.latency_ms ?? 0}ms${costPart}`;
+          if (Array.isArray(ev.attempt_diagnostics) && ev.attempt_diagnostics.some((d) => d.status !== "ok")) {
+            const bad = ev.attempt_diagnostics.filter((d) => d.status !== "ok")
+              .map((d) => `#${d.attempt}: ${d.error_code} [${d.schema_field || "-"}] finish=${d.finish_reason}`)
+              .join("; ");
+            diagHtml = `<div class="ev-diag"><strong>Диагностика формата:</strong> ${esc(bad)}</div>`;
           }
         } else if (et === "tool_catalog") {
           const cat = ev.catalog || {};
@@ -1182,23 +1144,14 @@
           details = `steps=${ev.steps_executed ?? 0} · pick_attempts=${ev.pick_attempts ?? 0} · elapsed=${ev.elapsed_ms ?? 0}ms`;
         }
 
-        const frameBtn = ev.frame_seq !== undefined && ev.frame_seq !== null && (ev.cameras?.length || 0) > 0
-          ? `<button type="button" class="btn-ghost" data-seq="${ev.frame_seq}">Кадр #${ev.frame_seq}</button>`
-          : "";
-
         div.className = `ev-item ${cls}`;
         div.innerHTML = `
           <div class="ev-head">
             <span>${esc(title)}</span>
-            ${frameBtn}
           </div>
           <div class="ev-meta">${details}</div>
           ${diagHtml}
         `;
-        const btn = div.querySelector("button[data-seq]");
-        if (btn) {
-          btn.addEventListener("click", () => jumpToSeq(Number(btn.dataset.seq)));
-        }
         tl.appendChild(div);
         tl.scrollTop = tl.scrollHeight;
       }
@@ -1217,24 +1170,6 @@
         $("repReason").textContent = ev.reason || "—";
       }
 
-      function pushCapturedFrame(seq, simTime, label, milestoneKind = null) {
-        if (seq === null || seq === undefined) return;
-        if (!allFrames.some((x) => x.seq === seq)) {
-          allFrames.push({ seq, sim_time_s: simTime, label });
-          if (allFrames.length > 0) {
-            $("playerBar").style.display = "flex";
-          }
-        }
-        if (milestoneKind !== null && !milestoneSeqs.some((x) => x.seq === seq)) {
-          milestoneSeqs.push({ seq, label, kind: milestoneKind });
-        }
-        if (followLive) {
-          displayFrameAtIndex(allFrames.length - 1, true);
-        } else {
-          renderFrameStrip();
-        }
-      }
-
       function handleEvent(ev) {
         const et = ev.event_type;
 
@@ -1244,20 +1179,34 @@
             $("telSimTime").textContent = `${Number(tVal).toFixed(2)} s`;
           }
           const lbl = ev.tool ? `шаг ${ev.step}: ${ev.tool}` : "движение";
-          pushCapturedFrame(ev.frame_seq, tVal, lbl, null);
+          showLiveFrame(ev.run_id, ev.frame_seq, tVal, lbl);
           return;
         }
 
         if (et === "phase") {
-          const isWarn = ev.phase === "analyzing";
+          const isWarn = ev.phase === "analyzing" || ev.phase === "role_recovery";
           updatePipelineStage(ev.phase, ev.detail || ev.phase, isWarn);
           return;
+        }
+
+        if (et === "role_decision") {
+          liveHttpCount += Number(ev.attempts_made || 1);
+          liveRepairCount += Number(ev.format_repairs || 0);
+          if (ev.usage && typeof ev.usage.cost === "number") {
+            liveCostRub += ev.usage.cost;
+          } else if (ev.attempts_made) {
+            liveCostUnknown = true;
+          }
+          updateVlmMeters();
+          updatePipelineStage(`role_${ev.role}`, `Роль ${ev.role} (${ev.latency_ms ?? 0} ms)`, ev.status === "failed");
         }
 
         appendTimelineEvent(ev);
 
         if (et === "goal_resolved") {
-          updatePipelineStage("goal_resolved", ev.goal ? `Цель привязана: ${ev.goal.target_object}` : `Отказ: ${ev.reason}`, !ev.goal);
+          updatePipelineStage("goal_resolved", ev.goal ? `Цель привязана: ${ev.goal.target_object}` : (ev.reason === "role_decompose_pending" ? "Запуск роли 1 (decompose)…" : `Отказ: ${ev.reason}`), !ev.goal && ev.reason !== "role_decompose_pending");
+        } else if (et === "task_plan_accepted") {
+          updatePipelineStage("task_plan_accepted", `Подзадачи утверждены (v${ev.task_plan_version})`);
         } else if (et === "tool_catalog") {
           updatePipelineStage("tool_catalog", "Каталог инструментов прочитан (observe, verify, pick, place...)");
         } else if (et === "initial_check") {
@@ -1265,6 +1214,18 @@
         } else if (et === "plan_created" || et === "plan_updated") {
           updatePipelineStage(et, `План v${ev.plan?.version} (${ev.plan?.note || "готов"})`, et === "plan_updated");
         } else if (et === "final") {
+          if (ev.vlm_stats) {
+            liveHttpCount = Number(ev.vlm_stats.http_requests || 0);
+            liveRepairCount = Number(ev.vlm_stats.format_repairs || 0);
+            if (typeof ev.vlm_stats.cost_rub === "number") {
+              liveCostRub = ev.vlm_stats.cost_rub;
+              liveCostUnknown = false;
+            } else {
+              liveCostRub = Number(ev.vlm_stats.reported_cost_rub || 0);
+              liveCostUnknown = !ev.vlm_stats.cost_known && liveHttpCount > 0;
+            }
+            updateVlmMeters();
+          }
           updatePipelineStage("final", `Итог: ${ev.reason} (${ev.elapsed_ms ?? 0} ms)`, !ev.success);
         }
 
@@ -1278,10 +1239,7 @@
           const label = et === "goal_resolved" ? "init" :
                         et === "step" ? `${ev.tool_call?.tool || "step"}` :
                         et;
-          let kind = "normal";
-          if (ev.status === "failed" || ev.error) kind = "failed";
-          if (ev.verify?.goal_satisfied || (et === "final" && ev.success)) kind = "satisfied";
-          pushCapturedFrame(ev.frame_seq, ev.observation?.sim_time_s, label, kind);
+          showLiveFrame(ev.run_id, ev.frame_seq, ev.observation?.sim_time_s, label);
         }
 
         if (et === "final") {
@@ -1289,12 +1247,27 @@
           setServerBusy(false);
           activeRunId = null;
           $("statusHint").textContent = ev.success
-            ? "Эпизод успешно завершён · можно прокрутить повтор"
+            ? "Эпизод успешно завершён (Real-Time)"
             : `Завершено: ${ev.reason}`;
           if (activeEs) {
             activeEs.close();
             activeEs = null;
           }
+        }
+      }
+
+      function updateKeyPill() {
+        const kp = $("vlmKeyPill");
+        const hasInputKey = Boolean($("apiKeyInput").value.trim());
+        if (hasInputKey) {
+          kp.className = "pill ok";
+          kp.textContent = "API-ключ: задан в форме";
+        } else if (serverHasKey) {
+          kp.className = "pill ok";
+          kp.textContent = "API-ключ: задан на сервере";
+        } else {
+          kp.className = "pill warn";
+          kp.textContent = "API-ключ: введите для запуска";
         }
       }
 
@@ -1304,62 +1277,27 @@
           if (!resp.ok) return;
           const h = await resp.json();
           $("backendShaPill").textContent = `sha: ${String(h.backend_sha || "unknown").slice(0, 7)}`;
-          const kp = $("vlmKeyPill");
-          if (h.vlm_key_configured) {
-            kp.className = "pill ok";
-            kp.textContent = "VLM ключ: задан на сервере";
-          } else {
-            kp.className = "pill warn";
-            kp.textContent = "VLM ключ: не задан (только Deterministic)";
+          if (h.vlm_model && !$("vlmModelInput").dataset.edited) {
+            $("vlmModelInput").value = h.vlm_model;
           }
+          if (h.vlm_base_url && !$("vlmBaseUrlInput").dataset.edited) {
+            $("vlmBaseUrlInput").value = h.vlm_base_url;
+          }
+          serverHasKey = Boolean(h.vlm_key_configured);
+          updateKeyPill();
           setServerBusy(Boolean(h.busy));
         } catch (_) {}
       }
+
+      $("apiKeyInput").addEventListener("input", updateKeyPill);
+      $("vlmModelInput").addEventListener("input", () => { $("vlmModelInput").dataset.edited = "1"; });
+      $("vlmBaseUrlInput").addEventListener("input", () => { $("vlmBaseUrlInput").dataset.edited = "1"; });
 
       $("faultSelect").addEventListener("change", () => {
         $("syntheticBanner").classList.toggle("visible", $("faultSelect").value !== "none");
       });
 
       $("seedInput").addEventListener("change", loadPreview);
-      $("backendSelect").addEventListener("change", loadPreview);
-
-      $("backToLiveBtn").addEventListener("click", () => {
-        stopReplay();
-        followLive = true;
-        if (allFrames.length > 0) {
-          displayFrameAtIndex(allFrames.length - 1, Boolean(activeRunId));
-        }
-      });
-
-      $("playPauseBtn").addEventListener("click", () => {
-        if (replayTimer) {
-          stopReplay();
-        } else {
-          startReplay();
-        }
-      });
-
-      $("prevFrameBtn").addEventListener("click", () => {
-        stopReplay();
-        followLive = false;
-        if (currentFrameIdx > 0) displayFrameAtIndex(currentFrameIdx - 1, false);
-      });
-
-      $("nextFrameBtn").addEventListener("click", () => {
-        stopReplay();
-        followLive = false;
-        if (currentFrameIdx + 1 < allFrames.length) displayFrameAtIndex(currentFrameIdx + 1, false);
-      });
-
-      $("frameScrubber").addEventListener("input", (e) => {
-        stopReplay();
-        followLive = false;
-        displayFrameAtIndex(Number(e.target.value), false);
-      });
-
-      $("replaySpeedSelect").addEventListener("change", () => {
-        if (replayTimer) startReplay();
-      });
 
       document.querySelectorAll(".preset-btn").forEach((btn) => {
         btn.addEventListener("click", () => {
@@ -1377,11 +1315,17 @@
           return;
         }
 
+        const enteredKey = $("apiKeyInput").value.trim();
+        if (!enteredKey && !serverHasKey) {
+          showRunStartError("Введите API-ключ VLM для реального запуска (или задайте ROUTERAI_API_KEY / .env).");
+          $("apiKeyInput").focus();
+          return;
+        }
+
         if (activeEs) {
           activeEs.close();
           activeEs = null;
         }
-        stopReplay();
 
         const payload = {
           instruction,
@@ -1389,23 +1333,25 @@
           fault_mode: $("faultSelect").value,
           playback_speed: Number($("speedSelect").value),
           frame_mode: $("frameModeSelect").value,
-          backend: $("backendSelect").value,
+          backend: "oracle",
           seed: Number($("seedInput").value || 0),
+          vlm_model: $("vlmModelInput").value.trim() || undefined,
+          vlm_base_url: $("vlmBaseUrlInput").value.trim() || undefined,
+          api_key: enteredKey || undefined,
         };
 
         setServerBusy(true);
-        resetPipeline("Инициализация симулятора и привязка цели…");
-        $("statusHint").textContent = "Запуск эпизода…";
+        resetPipeline("Запуск реального MuJoCo и подключение к VLM API…");
+        $("statusHint").textContent = "Выполняется живой эпизод…";
         $("reportCard").style.display = "none";
         $("timeline").innerHTML = '<div class="muted" style="font-size:12px;">Ожидание первого наблюдения…</div>';
-        $("frameStrip").innerHTML = "";
-        $("playerBar").style.display = "none";
         renderPlan(null);
-        allFrames = [];
-        milestoneSeqs = [];
-        currentFrameIdx = -1;
-        followLive = true;
         eventCount = 0;
+        liveHttpCount = 0;
+        liveCostRub = 0.0;
+        liveCostUnknown = false;
+        liveRepairCount = 0;
+        updateVlmMeters();
 
         try {
           const resp = await fetch("/api/runs", {
@@ -1420,9 +1366,8 @@
           }
 
           activeRunId = data.run_id;
-          viewingRunId = data.run_id;
-          $("sceneRunTag").textContent = `run=${activeRunId} · seed=${payload.seed} · ${payload.playback_speed}×`;
-          $("statusHint").textContent = `Эпизод ${activeRunId} выполняется…`;
+          $("sceneRunTag").textContent = `LIVE run=${activeRunId} · seed=${payload.seed} · ${payload.playback_speed}×`;
+          $("statusHint").textContent = `Эпизод ${activeRunId} идёт в реальном времени…`;
 
           const es = new EventSource(data.events_url);
           activeEs = es;
@@ -1430,6 +1375,8 @@
             "live_frame",
             "phase",
             "goal_resolved",
+            "task_plan_accepted",
+            "role_decision",
             "tool_catalog",
             "initial_check",
             "plan_created",

@@ -313,3 +313,142 @@ def test_demo_main_reports_occupied_port(monkeypatch, tmp_path, capsys):
     error = capsys.readouterr().err
     assert str(port) in error
     assert "--port" in error
+
+
+def test_demo_server_requires_api_key_for_realtime_vlm_modes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("MTR_API_KEY", raising=False)
+    monkeypatch.delenv("ROUTERAI_API_KEY", raising=False)
+    srv = create_server(host="127.0.0.1", port=0, default_backend="oracle")
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    port = srv.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    try:
+        for mode in ("vlm_roles", "vlm"):
+            code, res = _http_json(
+                f"{base}/api/runs",
+                method="POST",
+                body={"instruction": "Move red_cube_01 to left", "planner_mode": mode, "backend": "mock"},
+            )
+            assert code == 400
+            assert res["error"] == "invalid_request"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_demo_server_vlm_roles_hides_runtime_api_key_and_streams_role_events(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from orchestrator.roles import RoleRoutingConfig, VLMRoleClient
+
+    monkeypatch.delenv("MTR_API_KEY", raising=False)
+    monkeypatch.delenv("ROUTERAI_API_KEY", raising=False)
+    form_secret = "sk-realtime-ui-secret-do-not-leak-9911"
+
+    def _plugin_factory(backend: str, fault_mode: str, seed: int, scenario: str) -> tuple[Any, str, str | None]:
+        return _FrameMockPlugin(seed=seed, enable_release=True), "mock-live-roles", None
+
+    seen_auth_headers: list[str] = []
+
+    def _transport(_url: str, payload: dict[str, Any], headers: dict[str, str], _timeout: float) -> dict[str, Any]:
+        seen_auth_headers.append(headers.get("Authorization", ""))
+        sys_prompt = payload["messages"][0]["content"]
+        if sys_prompt.startswith("Role 1:"):
+            out: Any = {
+                "status": "ok",
+                "task_plan_version": 1,
+                "subtasks": [
+                    {
+                        "subtask_id": "s1",
+                        "instruction": "Move red_cube_01 to left",
+                        "target_object": "red_cube_01",
+                        "destination": {"kind": "region", "region": "left"},
+                    }
+                ],
+                "reason": "single_transfer",
+            }
+        elif sys_prompt.startswith("Role 2:"):
+            out = {
+                "status": "ok",
+                "subtask_id": "s1",
+                "tool_plan_version": 1,
+                "base_obs_seq": 1,
+                "steps": [
+                    {"tool": "pick", "arguments": {"target": "red_cube_01"}, "expected_postcondition": "holding_target"},
+                    {"tool": "place", "arguments": {"destination": {"kind": "region", "region": "left"}}, "expected_postcondition": "object_in_region_released"},
+                ],
+                "reason": "pick_and_place",
+            }
+        elif sys_prompt.startswith("Role 3:"):
+            user_txt = payload["messages"][1]["content"][0]["text"]
+            u = json.loads(user_txt)
+            tool_name = u["executed_call"]["tool"]
+            out = {
+                "status": "passed",
+                "reason_code": f"{tool_name}_ok",
+                "evidence": ["frame_and_state_ok"],
+                "state_matches_expected": True,
+            }
+        elif sys_prompt.startswith("Role 5:"):
+            out = {"decision": "complete", "reason_code": "all_done", "summary": "red_cube_01 in left"}
+        else:
+            out = {"decision": "complete", "reason_code": "subtask_done", "unmet_condition": None}
+        return {
+            "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(out)}}],
+            "usage": {"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70, "cost": 0.02},
+        }
+
+    def _patched_role_client(routing: RoleRoutingConfig, **kw: Any) -> VLMRoleClient:
+        kw["transport"] = _transport
+        return VLMRoleClient(routing, **kw)
+
+    monkeypatch.setattr(demo_server, "VLMRoleClient", _patched_role_client)
+
+    srv = create_server(
+        host="127.0.0.1",
+        port=0,
+        default_backend="mock",
+        plugin_factory=_plugin_factory,
+    )
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    port = srv.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    try:
+        with urllib.request.urlopen(f"{base}/", timeout=5.0) as resp:
+            html = resp.read().decode("utf-8")
+            assert 'value="vlm_roles"' in html
+            assert 'id="apiKeyInput"' in html
+            assert "frameScrubber" not in html
+            assert "playPauseBtn" not in html
+            assert "Mock stub" not in html
+            assert 'value="deterministic"' not in html
+
+        code, started = _http_json(
+            f"{base}/api/runs",
+            method="POST",
+            body={
+                "instruction": "Move red_cube_01 to left",
+                "planner_mode": "vlm_roles",
+                "fault_mode": "none",
+                "playback_speed": 0,
+                "frame_mode": "front",
+                "api_key": form_secret,
+            },
+        )
+        assert code == 202
+        assert form_secret not in json.dumps(started)
+
+        events = _read_sse_events(f"{base}/api/runs/{started['run_id']}/events")
+        assert form_secret not in json.dumps(events)
+        assert any(h == f"Bearer {form_secret}" for h in seen_auth_headers)
+        role_events = [e for e in events if e["event_type"] == "role_decision"]
+        assert len(role_events) >= 5
+        assert events[-1]["event_type"] == "final"
+        assert events[-1]["success"] is True
+        assert events[-1]["vlm_stats"]["http_requests"] == len(seen_auth_headers)
+        assert events[-1]["vlm_stats"]["cost_known"] is True
+    finally:
+        srv.shutdown()
+        srv.server_close()
