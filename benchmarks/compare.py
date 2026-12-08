@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import statistics
 import time
 from dataclasses import asdict
@@ -20,7 +21,7 @@ from orchestrator.failure_analysis import extract_goal_target_and_destination
 from orchestrator.goal_resolver import resolve_goal_from_observation
 from orchestrator.loop import run as run_single_loop
 from orchestrator.planners.deterministic import DeterministicPlanner
-from orchestrator.planners.vlm import DEFAULT_ROUTERAI_MODEL, FrameMode, VLMConfig, VLMPlanner
+from orchestrator.planners.vlm import FrameMode, VLMConfig, VLMPlanner
 from orchestrator.roles import (
     DeterministicRoleDecider,
     RoleRoutingConfig,
@@ -113,42 +114,70 @@ def _classify_failure_domain(reason: str, success: bool) -> str | None:
     return "physical"
 
 
-def _aggregate_usage(entries: list[dict[str, Any]]) -> tuple[int, int, dict[str, int], float]:
-    http_requests = 0
-    repairs = 0
+def _aggregate_http_stats(
+    entries: list[dict[str, Any]],
+    *,
+    is_paid_vlm: bool,
+) -> tuple[int, int, dict[str, int], float | None, bool, float]:
+    """Count all HTTP attempts uniformly and distinguish unknown cost from confirmed 0.0."""
+    http_requests = len(entries)
+    repairs = sum(
+        1
+        for item in entries
+        if bool(item.get("is_repair"))
+        or int(item.get("attempt", 1)) > 1
+        or int(item.get("format_repairs", 0)) > 0
+    )
     tokens = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-    cost = 0.0
+    partial_cost = 0.0
+    known_cost_calls = 0
+
     for item in entries:
-        http_requests += 1
         u = item.get("usage") if isinstance(item, dict) else None
         if isinstance(u, dict):
             for k in tokens:
                 if isinstance(u.get(k), int):
                     tokens[k] += int(u[k])
-            if isinstance(u.get("cost"), (int, float)):
-                cost += float(u["cost"])
-        if item.get("format_repairs"):
-            repairs += int(item["format_repairs"])
-    return http_requests, repairs, tokens, round(cost, 6)
+            raw_cost = u.get("cost")
+            if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) and math.isfinite(float(raw_cost)):
+                partial_cost += float(raw_cost)
+                known_cost_calls += 1
+
+    if not is_paid_vlm:
+        return 0, 0, tokens, 0.0, True, 0.0
+
+    reported_cost = round(partial_cost, 6)
+    if http_requests > 0 and known_cost_calls == http_requests:
+        return http_requests, repairs, tokens, reported_cost, True, reported_cost
+    return http_requests, repairs, tokens, None, False, reported_cost
 
 
-def _extract_role_usage_from_events(events: tuple[dict[str, Any], ...]) -> tuple[int, int, dict[str, int], float]:
-    http_requests = 0
-    repairs = 0
-    tokens = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-    cost = 0.0
+def _count_deterministic_roles(events: tuple[dict[str, Any], ...]) -> int:
+    return sum(1 for ev in events if ev.get("event_type") == "role_decision")
+
+
+def _extract_fault_signals(events: tuple[dict[str, Any], ...], fault_mode: FaultMode) -> tuple[bool, list[str]]:
+    codes: list[str] = []
     for ev in events:
-        if ev.get("event_type") == "role_decision":
-            http_requests += int(ev.get("attempts_made", 1))
-            repairs += int(ev.get("format_repairs", 0))
-            u = ev.get("usage")
-            if isinstance(u, dict):
-                for k in tokens:
-                    if isinstance(u.get(k), int):
-                        tokens[k] += int(u[k])
-                if isinstance(u.get("cost"), (int, float)):
-                    cost += float(u["cost"])
-    return http_requests, repairs, tokens, round(cost, 6)
+        if ev.get("event_type") == "step" and isinstance(ev.get("error"), dict):
+            code = ev["error"].get("code")
+            if isinstance(code, str) and code:
+                codes.append(code)
+    if fault_mode == "grasp_failed":
+        return ("GRASP_FAILED" in codes), codes
+    if fault_mode == "object_lost":
+        return ("OBJECT_LOST" in codes), codes
+    return bool(codes), codes
+
+
+def _default_model_label(mode: CompareMode) -> str:
+    return {
+        "fixed": "fixed_plan",
+        "deterministic": "deterministic",
+        "deterministic_roles": "deterministic_roles",
+        "vlm_single": "vlm_single",
+        "vlm_roles": "vlm_roles",
+    }[mode]
 
 
 def run_single_episode(
@@ -166,39 +195,48 @@ def run_single_episode(
     vlm_frame_mode: FrameMode = "front",
     role_config_path: Path | None = None,
     trace_dir: Path | None = None,
+    planner_override: Any | None = None,
+    decider_override: Any | None = None,
 ) -> dict[str, Any]:
-    """Run one matched episode in a fresh backend instance and return a normalized comparison row."""
-    plugin, backend_sha, fault_source = _build_backend_plugin(
-        backend=backend,
-        fault_mode=fault_mode,
-        seed=seed,
-        scenario=scenario,
-    )
-    trace_path = (trace_dir / f"seed{seed}_{fault_mode}_{mode}.jsonl") if trace_dir is not None else None
+    """Run one matched episode in a fresh backend instance; never raises to preserve prior rows."""
     t0 = time.monotonic()
-    http_requests = 0
-    role_calls = 0
-    format_repairs = 0
-    tokens = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-    cost_rub = 0.0
-    model_name = "deterministic"
+    plugin = None
+    backend_sha = "unknown"
+    fault_source: str | None = None
+    model_name = _default_model_label(mode)
+    trace_path = (trace_dir / f"seed{seed}_{fault_mode}_{mode}.jsonl") if trace_dir is not None else None
+
+    planner: Any = None
+    decider: Any = None
+    limits_dict: dict[str, Any] = {"max_actions": max_actions, "max_pick_attempts": max_pick_attempts, "timeout_s": timeout_s}
 
     try:
+        plugin, backend_sha, fault_source = _build_backend_plugin(
+            backend=backend,
+            fault_mode=fault_mode,
+            seed=seed,
+            scenario=scenario,
+        )
+
         if mode in {"fixed", "deterministic", "vlm_single"}:
             limits = RunLimits(
                 max_actions=max_actions,
                 max_pick_attempts=max_pick_attempts,
                 timeout_s=timeout_s,
             )
+            limits_dict = asdict(limits)
             obs_res = plugin.invoke_tool("observe", {})
             if not obs_res.success or not isinstance(obs_res.output, dict):
-                raise RuntimeError("initial observe failed")
+                raise RuntimeError("backend_unavailable")
             res_goal = resolve_goal_from_observation(instruction, obs_res.output, scenario=scenario)
             if res_goal.goal is None:
-                raise RuntimeError(f"goal resolution failed: {res_goal.reason}")
+                raise ValueError(f"goal_resolution_failed:{res_goal.reason or 'ambiguous_goal'}")
 
-            if mode == "fixed":
-                planner: Any = FixedPlanPlanner()
+            if planner_override is not None:
+                planner = planner_override
+                model_name = getattr(planner, "config", None).model if hasattr(planner, "config") else getattr(planner, "mode", model_name)
+            elif mode == "fixed":
+                planner = FixedPlanPlanner()
                 model_name = "fixed_plan"
             elif mode == "deterministic":
                 planner = DeterministicPlanner()
@@ -225,18 +263,32 @@ def run_single_episode(
                 trace_path=trace_path,
             )
             if isinstance(planner, VLMPlanner):
-                # Count all usage entries recorded by VLMPlanner (plus format repair events if any).
-                usage_entries = [{"usage": u} for u in planner.usage_history]
-                http_requests, _, tokens, cost_rub = _aggregate_usage(usage_entries)
-            limits_dict = asdict(limits)
+                http_requests, format_repairs, tokens, cost_rub, cost_known, reported_cost = _aggregate_http_stats(
+                    planner.call_history,
+                    is_paid_vlm=True,
+                )
+            else:
+                http_requests, format_repairs, tokens, cost_rub, cost_known, reported_cost = (
+                    0,
+                    0,
+                    {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                    0.0,
+                    True,
+                    0.0,
+                )
+            role_calls = 0
         else:
             wf_limits = WorkflowLimits(
                 max_actions=max_actions,
                 max_pick_attempts_per_goal=max_pick_attempts,
                 timeout_s=timeout_s,
             )
-            if mode == "deterministic_roles":
-                decider: Any = DeterministicRoleDecider()
+            limits_dict = asdict(wf_limits)
+            if decider_override is not None:
+                decider = decider_override
+                model_name = getattr(decider, "mode", model_name)
+            elif mode == "deterministic_roles":
+                decider = DeterministicRoleDecider()
                 model_name = "deterministic_roles"
             else:
                 routing = RoleRoutingConfig.from_env(
@@ -264,50 +316,130 @@ def run_single_episode(
                 trace_path=trace_path,
             )
             if isinstance(decider, VLMRoleClient):
-                # Prefer actual VLMRoleClient.call_history so failed HTTP attempts are included too.
-                http_requests = len(decider.call_history)
-                role_calls = len(decider.call_history)
-                format_repairs = sum(1 for item in decider.call_history if item.get("attempt", 1) > 1)
-                _, _, tokens, cost_rub = _aggregate_usage(decider.call_history)
+                http_requests, format_repairs, tokens, cost_rub, cost_known, reported_cost = _aggregate_http_stats(
+                    decider.call_history,
+                    is_paid_vlm=True,
+                )
+                role_calls = http_requests
             else:
-                role_calls, format_repairs, tokens, cost_rub = _extract_role_usage_from_events(result.events)
-                http_requests = 0
-            limits_dict = asdict(wf_limits)
-    finally:
-        plugin.close()
+                role_calls = _count_deterministic_roles(result.events)
+                http_requests, format_repairs, tokens, cost_rub, cost_known, reported_cost = (
+                    0,
+                    0,
+                    {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                    0.0,
+                    True,
+                    0.0,
+                )
 
-    elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
-    fv = result.final_verify or {}
-    return {
-        "mode": mode,
-        "planner_mode": result.planner_mode,
-        "model": model_name,
-        "backend_sha": backend_sha,
-        "seed": seed,
-        "scenario": scenario,
-        "fault_mode": fault_mode,
-        "fault_source": fault_source,
-        "limits": limits_dict,
-        "success": result.success,
-        "reason": result.reason,
-        "failure_domain": _classify_failure_domain(result.reason, result.success),
-        "goal_satisfied": bool(fv.get("goal_satisfied", False)),
-        "gripper_released": bool(fv.get("gripper_released", False)),
-        "verify_status": fv.get("status", "unknown"),
-        "actions": result.steps_executed,
-        "attempts": result.pick_attempts,
-        "role_calls": role_calls,
-        "http_requests": http_requests,
-        "format_repairs": format_repairs,
-        "elapsed_ms": elapsed_ms,
-        "usage": tokens,
-        "cost_rub": cost_rub,
-        "trace_path": str(trace_path) if trace_path is not None else None,
-    }
+        elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        fv = result.final_verify or {}
+        fault_triggered, observed_errors = _extract_fault_signals(result.events, fault_mode)
+        return {
+            "mode": mode,
+            "planner_mode": result.planner_mode,
+            "model": model_name,
+            "backend_sha": backend_sha,
+            "seed": seed,
+            "scenario": scenario,
+            "fault_mode": fault_mode,
+            "fault_source": fault_source,
+            "fault_triggered": fault_triggered,
+            "observed_errors": observed_errors,
+            "limits": limits_dict,
+            "success": result.success,
+            "reason": result.reason,
+            "failure_domain": _classify_failure_domain(result.reason, result.success),
+            "goal_satisfied": bool(fv.get("goal_satisfied", False)),
+            "gripper_released": bool(fv.get("gripper_released", False)),
+            "verify_status": fv.get("status", "unknown"),
+            "actions": result.steps_executed,
+            "attempts": result.pick_attempts,
+            "role_calls": role_calls,
+            "http_requests": http_requests,
+            "format_repairs": format_repairs,
+            "elapsed_ms": elapsed_ms,
+            "usage": tokens,
+            "cost_rub": cost_rub,
+            "cost_known": cost_known,
+            "reported_cost_rub": reported_cost,
+            "trace_path": str(trace_path) if trace_path is not None else None,
+        }
+    except Exception as exc:  # noqa: BLE001
+        elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        msg = str(exc)
+        if msg.startswith("goal_resolution_failed:"):
+            reason = msg.split(":", 1)[1] or "ambiguous_goal"
+        elif msg == "backend_unavailable":
+            reason = "backend_unavailable"
+        else:
+            reason = f"episode_error_{type(exc).__name__}"
+
+        # Preserve any HTTP attempts that already occurred before the failure!
+        if isinstance(planner, VLMPlanner):
+            http_requests, format_repairs, tokens, cost_rub, cost_known, reported_cost = _aggregate_http_stats(
+                planner.call_history,
+                is_paid_vlm=True,
+            )
+            role_calls = 0
+        elif isinstance(decider, VLMRoleClient):
+            http_requests, format_repairs, tokens, cost_rub, cost_known, reported_cost = _aggregate_http_stats(
+                decider.call_history,
+                is_paid_vlm=True,
+            )
+            role_calls = http_requests
+        else:
+            is_paid = mode in {"vlm_single", "vlm_roles"}
+            http_requests, format_repairs, tokens, cost_rub, cost_known, reported_cost = (
+                0,
+                0,
+                {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                (None if is_paid else 0.0),
+                (not is_paid),
+                0.0,
+            )
+            role_calls = 0
+
+        return {
+            "mode": mode,
+            "planner_mode": mode,
+            "model": model_name,
+            "backend_sha": backend_sha,
+            "seed": seed,
+            "scenario": scenario,
+            "fault_mode": fault_mode,
+            "fault_source": fault_source,
+            "fault_triggered": False,
+            "observed_errors": [],
+            "limits": limits_dict,
+            "success": False,
+            "reason": reason,
+            "failure_domain": "model" if reason in {"ambiguous_goal", "unsupported_goal", "target_not_found"} else "physical",
+            "goal_satisfied": False,
+            "gripper_released": False,
+            "verify_status": "unknown",
+            "actions": 0,
+            "attempts": 0,
+            "role_calls": role_calls,
+            "http_requests": http_requests,
+            "format_repairs": format_repairs,
+            "elapsed_ms": elapsed_ms,
+            "usage": tokens,
+            "cost_rub": cost_rub,
+            "cost_known": cost_known,
+            "reported_cost_rub": reported_cost,
+            "trace_path": str(trace_path) if trace_path is not None else None,
+        }
+    finally:
+        if plugin is not None:
+            try:
+                plugin.close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def summarize_results(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """Aggregate per-mode pass rate, latency median/mean, requests, and cost."""
+    """Aggregate per-mode pass rate, fault activation, latency median/mean, requests, and cost."""
     by_mode: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
         by_mode.setdefault(row["mode"], []).append(row)
@@ -316,14 +448,21 @@ def summarize_results(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     for mode, items in by_mode.items():
         latencies = [float(x["elapsed_ms"]) for x in items]
         passed = sum(1 for x in items if x["success"] and x["goal_satisfied"])
+        unknown_cost_eps = sum(1 for x in items if not x.get("cost_known", False))
+        known_costs = [float(x["cost_rub"]) for x in items if x.get("cost_known") and x.get("cost_rub") is not None]
+        partial_costs = [float(x.get("reported_cost_rub", 0.0)) for x in items]
         summary[mode] = {
             "total": len(items),
             "passed": passed,
             "pass_rate": round(passed / len(items), 4) if items else 0.0,
+            "faults_triggered": sum(1 for x in items if x.get("fault_triggered")),
             "avg_elapsed_ms": round(statistics.mean(latencies), 2) if latencies else 0.0,
             "p50_elapsed_ms": round(statistics.median(latencies), 2) if latencies else 0.0,
             "total_http_requests": sum(int(x["http_requests"]) for x in items),
-            "total_cost_rub": round(sum(float(x["cost_rub"]) for x in items), 6),
+            "total_cost_rub": round(sum(known_costs), 6) if unknown_cost_eps == 0 else None,
+            "cost_known": unknown_cost_eps == 0,
+            "reported_cost_rub": round(sum(partial_costs), 6),
+            "unknown_cost_episodes": unknown_cost_eps,
         }
     return summary
 
@@ -345,31 +484,39 @@ def run_comparison_suite(
     summary_out: Path | None = None,
     trace_dir: Path | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Run matched comparison across seeds & modes, flushing every completed episode immediately to JSONL."""
     rows: list[dict[str, Any]] = []
-    for seed in seeds:
-        for mode in modes:
-            row = run_single_episode(
-                mode=mode,
-                seed=seed,
-                instruction=instruction,
-                fault_mode=fault_mode,
-                backend=backend,
-                max_actions=max_actions,
-                max_pick_attempts=max_pick_attempts,
-                timeout_s=timeout_s,
-                vlm_profile=vlm_profile,
-                vlm_frame_mode=vlm_frame_mode,
-                role_config_path=role_config_path,
-                trace_dir=trace_dir,
-            )
-            rows.append(row)
+    fh = None
+    try:
+        if out_jsonl is not None:
+            out_jsonl.parent.mkdir(parents=True, exist_ok=True)
+            fh = out_jsonl.open("w", encoding="utf-8", newline="\n")
+
+        for seed in seeds:
+            for mode in modes:
+                row = run_single_episode(
+                    mode=mode,
+                    seed=seed,
+                    instruction=instruction,
+                    fault_mode=fault_mode,
+                    backend=backend,
+                    max_actions=max_actions,
+                    max_pick_attempts=max_pick_attempts,
+                    timeout_s=timeout_s,
+                    vlm_profile=vlm_profile,
+                    vlm_frame_mode=vlm_frame_mode,
+                    role_config_path=role_config_path,
+                    trace_dir=trace_dir,
+                )
+                rows.append(row)
+                if fh is not None:
+                    fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+                    fh.flush()
+    finally:
+        if fh is not None:
+            fh.close()
 
     summary = summarize_results(rows)
-    if out_jsonl is not None:
-        out_jsonl.parent.mkdir(parents=True, exist_ok=True)
-        with out_jsonl.open("w", encoding="utf-8", newline="\n") as fh:
-            for row in rows:
-                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
     if summary_out is not None:
         summary_out.parent.mkdir(parents=True, exist_ok=True)
         summary_out.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

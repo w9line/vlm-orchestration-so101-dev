@@ -241,3 +241,49 @@ def test_vlm_config_blocks_cross_host_key_inheritance_and_hides_api_key_in_repr(
     assert "other-host-key" not in repr(other)
 
 
+def test_vlm_planner_counts_http_attempts_before_transport_even_without_usage_or_on_timeout() -> None:
+    import pytest
+    from orchestrator.contracts import PlannerTransportError, StepContext
+
+    seq = iter(
+        [
+            {"choices": [{"message": {"content": '{"type":"tool_call","tool":"pick","arguments":{"target":"red_cube_01"}}'}}]},  # no usage!
+            TimeoutError("read timed out"),
+        ]
+    )
+
+    def _transport(_url: str, _payload: dict[str, Any], _headers: dict[str, str], _timeout: float) -> dict[str, Any]:
+        nxt = next(seq)
+        if isinstance(nxt, Exception):
+            raise nxt
+        return nxt
+
+    cfg = VLMConfig(base_url="https://routerai.ru/api/v1", model="google/gemini-3.1-flash-lite", frame_mode="none")
+    planner = VLMPlanner(cfg, transport=_transport)
+    goal = build_transfer_goal("Move red_cube_01 to left", "red_cube_01", "left")
+    ctx = StepContext(
+        instruction=goal.instruction,
+        goal=goal,
+        allowed_tools=(),
+        observation={"sim_time_s": 0.0, "gripper": "open", "held_object_id": None, "objects": []},
+        last_step=None,
+        step_index=1,
+        remaining_actions=6,
+        remaining_pick_attempts=2,
+    )
+
+    dec = planner.choose(ctx)
+    assert dec.tool == "pick"
+    assert planner.request_count == 1
+    assert len(planner.call_history) == 1
+    assert planner.call_history[0]["usage"] is None
+    assert planner.call_history[0]["status"] == "ok"
+
+    with pytest.raises(PlannerTransportError):
+        planner.choose(ctx)
+    assert planner.request_count == 2
+    assert len(planner.call_history) == 2
+    assert planner.call_history[1]["status"] == "transport_error"
+
+
+

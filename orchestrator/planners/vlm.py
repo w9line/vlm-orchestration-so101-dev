@@ -6,6 +6,7 @@ import json
 import os
 import re
 import struct
+import time
 import urllib.error
 import urllib.request
 import zlib
@@ -285,6 +286,8 @@ class VLMPlanner:
         self._transport = transport or _default_http_post
         self._frame_provider = frame_provider
         self.usage_history: list[dict[str, Any]] = []
+        self.call_history: list[dict[str, Any]] = []
+        self.request_count: int = 0
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -361,31 +364,56 @@ class VLMPlanner:
         req_timeout_s = self.config.timeout_s
         if context.remaining_timeout_s is not None:
             req_timeout_s = max(0.001, min(self.config.timeout_s, float(context.remaining_timeout_s)))
+
+        self.request_count += 1
+        attempt_entry: dict[str, Any] = {
+            "model": self.config.model,
+            "step_index": context.step_index,
+            "is_repair": bool(context.format_repair_error),
+            "frame_attached": self.config.frame_mode != "none",
+            "status": "pending",
+            "latency_ms": 0.0,
+            "usage": None,
+        }
+        self.call_history.append(attempt_entry)
+        t0 = time.monotonic()
         try:
             response = self._transport(url, payload, self._headers(), req_timeout_s)
         except (urllib.error.URLError, TimeoutError, OSError, PlannerTransportError) as exc:
+            attempt_entry["latency_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
+            attempt_entry["status"] = "transport_error"
             if isinstance(exc, PlannerTransportError):
                 raise
             raise PlannerTransportError("vlm_transport_error", f"{type(exc).__name__}") from exc
+        attempt_entry["latency_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
         if not isinstance(response, dict):
+            attempt_entry["status"] = "invalid_transport_response"
             raise PlannerTransportError("vlm_transport_error", "non-object transport response")
         if isinstance(response.get("usage"), dict):
-            self.usage_history.append(dict(response["usage"]))
-        choices = response.get("choices")
-        if not isinstance(choices, list) or not choices:
-            raise ValueError("VLM response missing choices")
-        first_choice = choices[0]
-        if not isinstance(first_choice, dict):
-            raise ValueError("VLM response choices[0] must be an object")
-        msg = first_choice.get("message")
-        if not isinstance(msg, dict):
-            raise ValueError("VLM response message must be an object")
-        content = msg.get("content", "")
-        if isinstance(content, list):
-            content = "".join(
-                part.get("text", "") for part in content if isinstance(part, dict) and part.get("type") == "text"
-            )
-        if not isinstance(content, str) or not content.strip():
-            raise ValueError("VLM response content is empty")
-        raw_decision = _extract_json_object(content)
-        return Decision.from_dict(raw_decision)
+            usage_copy = dict(response["usage"])
+            self.usage_history.append(usage_copy)
+            attempt_entry["usage"] = usage_copy
+        try:
+            choices = response.get("choices")
+            if not isinstance(choices, list) or not choices:
+                raise ValueError("VLM response missing choices")
+            first_choice = choices[0]
+            if not isinstance(first_choice, dict):
+                raise ValueError("VLM response choices[0] must be an object")
+            msg = first_choice.get("message")
+            if not isinstance(msg, dict):
+                raise ValueError("VLM response message must be an object")
+            content = msg.get("content", "")
+            if isinstance(content, list):
+                content = "".join(
+                    part.get("text", "") for part in content if isinstance(part, dict) and part.get("type") == "text"
+                )
+            if not isinstance(content, str) or not content.strip():
+                raise ValueError("VLM response content is empty")
+            raw_decision = _extract_json_object(content)
+            decision = Decision.from_dict(raw_decision)
+        except Exception:
+            attempt_entry["status"] = "invalid_output"
+            raise
+        attempt_entry["status"] = "ok"
+        return decision
