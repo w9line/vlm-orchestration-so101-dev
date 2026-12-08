@@ -332,3 +332,85 @@ def test_p2_vlm_request_timeout_clamped_to_remaining_budget_and_trace_sanitizes_
     trace_text = trace_file.read_text(encoding="utf-8")
     assert "sk-leak-marker" not in trace_text
     assert "data:image/png;base64" not in trace_text
+
+
+def test_audit_nominal_transfer_advances_plan_without_spurious_replan_and_preserves_steps_taken(tmp_path: Path) -> None:
+    plugin = MockOraclePlugin(seed=0, initial_region="right")
+    goal = build_transfer_goal("Move red_cube_01 to left", "red_cube_01", "left")
+    trace_file = tmp_path / "nominal.jsonl"
+
+    result = run(goal, DeterministicPlanner(), plugin, trace_path=trace_file)
+
+    assert result.success is True
+    assert result.plan is not None
+    assert result.plan.version == 1
+    assert not any(ev["event_type"] == "plan_updated" for ev in result.events)
+    assert result.final_report is not None
+    assert result.final_report.steps_taken == ("1:pick(completed)", "2:place(completed)")
+    assert result.final_report.recovery_events == ()
+
+
+def test_audit_single_grasp_failure_replans_exactly_once_and_preserves_report() -> None:
+    from plugins.oracle import SyntheticFirstGraspFaultPlugin
+
+    plugin = SyntheticFirstGraspFaultPlugin(MockOraclePlugin(seed=0), fail_pick_call_number=1)
+    goal = build_transfer_goal("Move red_cube_01 to left", "red_cube_01", "left")
+
+    result = run(goal, DeterministicPlanner(), plugin, fault_source="injected_adapter_fault")
+
+    assert result.success is True
+    plan_updates = [ev for ev in result.events if ev["event_type"] == "plan_updated"]
+    assert len(plan_updates) == 1
+    assert result.plan is not None
+    assert result.plan.version == 2
+    assert result.final_report is not None
+    assert result.final_report.steps_taken == ("1:pick(failed)", "2:pick(completed)", "3:place(completed)")
+    assert result.final_report.recovery_events == ("step1:GRASP_FAILED->re_observe_and_retry_pick",)
+
+
+def test_audit_goal_resolver_word_boundaries_negations_and_conflicting_color() -> None:
+    from orchestrator.goal_resolver import resolve_goal_from_observation
+
+    obs = {
+        "gripper": "open",
+        "held_object_id": None,
+        "objects": [
+            {"id": "red_cube_01", "color": "red", "kind": "cube", "region": "right"},
+            {"id": "blue_cube_01", "color": "blue", "kind": "cube", "region": "center"},
+        ],
+    }
+    # Substring false positives must NOT match 'right' or 'blue'
+    assert resolve_goal_from_observation("Исправь красный кубик", obs).reason == "ambiguous_goal"
+    assert resolve_goal_from_observation("Синхронизируй сцену влево", obs).reason == "ambiguous_goal"
+    # Explicit ID + conflicting second color -> ambiguous_goal
+    assert resolve_goal_from_observation("Move red_cube_01 and blue cube to left", obs).reason == "ambiguous_goal"
+    # Russian negation -> unsupported_goal
+    assert resolve_goal_from_observation("Не надо двигать красный кубик влево", obs).reason == "unsupported_goal"
+
+
+def test_audit_cli_rejected_goal_writes_trace_when_trace_out_provided(tmp_path: Path, capsys) -> None:
+    from orchestrator.cli import main as cli_main
+
+    trace_file = tmp_path / "rejected_cli.jsonl"
+    code = cli_main(["--instruction", "Move something somewhere", "--backend", "mock", "--trace-out", str(trace_file)])
+    payload = json.loads(capsys.readouterr().out)
+
+    assert code == 2
+    assert payload["reason"] == "ambiguous_goal"
+    assert trace_file.exists()
+    logged = json.loads(trace_file.read_text(encoding="utf-8").strip())
+    assert logged["event_type"] == "final"
+    assert logged["reason"] == "ambiguous_goal"
+    assert logged["steps_executed"] == 0
+
+
+def test_audit_grasp_failed_with_insufficient_actions_reports_action_budget() -> None:
+    plugin = MockOraclePlugin(seed=0, fail_pick_attempts={1})
+    goal = build_transfer_goal("Move red_cube_01 to left", "red_cube_01", "left")
+
+    result = run(goal, DeterministicPlanner(), plugin, limits=RunLimits(max_actions=2, max_pick_attempts=2))
+
+    assert result.success is False
+    assert result.reason == "action_budget_exhausted"
+    steps = [ev for ev in result.events if ev["event_type"] == "step"]
+    assert steps[0]["failure_analysis"]["recommended_action"] == "stop_action_budget_exhausted"

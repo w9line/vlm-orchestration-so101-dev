@@ -8,16 +8,16 @@ from typing import Any
 from .contracts import Goal
 
 _COLOR_PATTERNS: dict[str, tuple[str, ...]] = {
-    "red": (r"\bred\b", r"красн(?:ый|ого|ому|ым|ом|ую|ая)?"),
-    "green": (r"\bgreen\b", r"зел[её]н(?:ый|ого|ому|ым|ом|ую|ая)?"),
-    "blue": (r"\bblue\b", r"син(?:ий|его|ему|им|ем|юю|яя)?"),
-    "yellow": (r"\byellow\b", r"ж[её]лт(?:ый|ого|ому|ым|ом|ую|ая)?"),
+    "red": (r"\bred\b", r"(?<!\w)красн(?:ый|ого|ому|ым|ом|ую|ая)?(?!\w)"),
+    "green": (r"\bgreen\b", r"(?<!\w)зел[её]н(?:ый|ого|ому|ым|ом|ую|ая)?(?!\w)"),
+    "blue": (r"\bblue\b", r"(?<!\w)син(?:ий|его|ему|им|ем|юю|яя)?(?!\w)"),
+    "yellow": (r"\byellow\b", r"(?<!\w)ж[её]лт(?:ый|ого|ому|ым|ом|ую|ая)?(?!\w)"),
 }
 
 _REGION_PATTERNS: dict[str, tuple[str, ...]] = {
-    "left": (r"\bleft\b", r"влево", r"слева", r"налево", r"лев(?:ую|ой|ая|ом|о)"),
-    "right": (r"\bright\b", r"вправо", r"справа", r"направо", r"прав(?:ую|ой|ая|ом|о)"),
-    "center": (r"\bcenter\b", r"\bcentre\b", r"\bmiddle\b", r"в\s+центр", r"центр(?:е|а)?", r"середин(?:у|е|а)"),
+    "left": (r"\bleft\b", r"(?<!\w)влево(?!\w)", r"(?<!\w)слева(?!\w)", r"(?<!\w)налево(?!\w)", r"(?<!\w)лев(?:ую|ой|ая|ом|о)(?!\w)"),
+    "right": (r"\bright\b", r"(?<!\w)вправо(?!\w)", r"(?<!\w)справа(?!\w)", r"(?<!\w)направо(?!\w)", r"(?<!\w)прав(?:ую|ой|ая|ом|о)(?!\w)"),
+    "center": (r"\bcenter\b", r"\bcentre\b", r"\bmiddle\b", r"(?<!\w)в\s+центр(?!\w)", r"(?<!\w)центр(?:е|а)?(?!\w)", r"(?<!\w)середин(?:у|е|а)(?!\w)"),
 }
 
 _UNSUPPORTED_PATTERNS: tuple[str, ...] = (
@@ -27,10 +27,10 @@ _UNSUPPORTED_PATTERNS: tuple[str, ...] = (
     r"\binside\b",
     r"\bleft_of\b",
     r"\bright_of\b",
-    r"контейнер",
+    r"(?<!\w)контейнер\w*",
     r"друг\s+на\s+друга",
-    r"стопк",
-    r"толкн",
+    r"(?<!\w)стопк\w*",
+    r"(?<!\w)толкн\w*",
 )
 
 _NEGATION_PATTERNS: tuple[str, ...] = (
@@ -38,7 +38,10 @@ _NEGATION_PATTERNS: tuple[str, ...] = (
     r"\bdo\s+not\b",
     r"\bnever\b",
     r"\bavoid\b",
-    r"(?<!\w)не\s+(?:трогай|двигай|переноси|бери|клад|ставь|перемещай)",
+    r"\bstop\s+moving\b",
+    r"(?<!\w)не\s+надо(?!\w)",
+    r"(?<!\w)нельзя(?!\w)",
+    r"(?<!\w)не\s+(?:трогай|двигай|переноси|бери|клад\w*|ставь|перемещай)",
 )
 
 
@@ -117,6 +120,12 @@ def resolve_goal_from_observation(
     objects = observation.get("objects", ()) if isinstance(observation, dict) else ()
     valid_objects = [obj for obj in objects if isinstance(obj, dict) and isinstance(obj.get("id"), str)]
 
+    matched_colors = {
+        color
+        for color, patterns in _COLOR_PATTERNS.items()
+        if any(re.search(pat, text) for pat in patterns)
+    }
+
     # 1. Exact object ID mention in instruction takes precedence and matches against live scene.
     mentioned_ids = [
         obj["id"]
@@ -149,6 +158,14 @@ def resolve_goal_from_observation(
                 reason="unsupported_goal",
                 explanation=f"Object {chosen['id']!r} has kind={chosen.get('kind')!r}; only cubes are supported.",
             )
+        conflicting_colors = matched_colors - ({chosen.get("color")} if chosen.get("color") else set())
+        if conflicting_colors:
+            return GoalResolution(
+                goal=None,
+                reason="ambiguous_goal",
+                explanation=f"Instruction mentions both {chosen['id']} and another color {sorted(conflicting_colors)}.",
+                candidates=(chosen["id"],),
+            )
         return GoalResolution(
             goal=build_transfer_goal(raw, chosen["id"], target_region, scenario=scenario),
             reason=None,
@@ -172,6 +189,14 @@ def resolve_goal_from_observation(
                 reason="unsupported_goal",
                 explanation=f"Object {chosen_id!r} has kind={chosen_obj.get('kind')!r}; only cubes are supported.",
             )
+        conflicting_colors = matched_colors - ({chosen_obj.get("color")} if chosen_obj.get("color") else set())
+        if conflicting_colors:
+            return GoalResolution(
+                goal=None,
+                reason="ambiguous_goal",
+                explanation=f"Instruction mentions both {chosen_id} and another color {sorted(conflicting_colors)}.",
+                candidates=(chosen_id,),
+            )
         return GoalResolution(
             goal=build_transfer_goal(raw, chosen_id, target_region, scenario=scenario),
             reason=None,
@@ -180,11 +205,6 @@ def resolve_goal_from_observation(
         )
 
     # 2. Color-based resolution against live scene objects (catches duplicates & missing colors!).
-    matched_colors = {
-        color
-        for color, patterns in _COLOR_PATTERNS.items()
-        if any(re.search(pat, text) for pat in patterns)
-    }
     if len(matched_colors) == 0:
         # Check for unknown color adjectives like purple/orange/white/black
         if re.search(r"\b(?:purple|orange|white|black|pink|brown)\b|фиолетов|оранжев|бел|черн|розов", text):

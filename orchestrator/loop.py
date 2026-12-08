@@ -652,6 +652,15 @@ def run(
             )
         else:
             last_failure_analysis = None
+            # Advance active plan cleanly along the nominal path ("следующий шаг по плану").
+            if active_plan is not None and active_plan.steps and active_plan.steps[0].action == validated_call.tool:
+                active_plan = ExecutionPlan(
+                    version=active_plan.version,
+                    goal_summary=active_plan.goal_summary,
+                    steps=active_plan.steps[1:],
+                    status="active",
+                    note=active_plan.note,
+                )
 
         steps_taken_log.append(
             f"{step_num}:{validated_call.tool}({safe_status})"
@@ -695,6 +704,10 @@ def run(
         if failure_diag is not None and failure_diag.category == "fatal":
             if failure_diag.recommended_action == "stop_pick_budget_exhausted" and pick_attempts >= limits.max_pick_attempts:
                 return _finish(False, "pick_budget_exhausted")
-            if failure_diag.recommended_action in {"stop_budget_insufficient", "stop_pick_budget_exhausted"}:
+            if failure_diag.recommended_action in {
+                "stop_budget_insufficient",
+                "stop_action_budget_exhausted",
+                "stop_pick_budget_exhausted",
+            }:
                 return _finish(False, "action_budget_exhausted")
             return _finish(False, "non_retryable_action_error")

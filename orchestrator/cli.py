@@ -140,14 +140,36 @@ def main(argv: Sequence[str] | None = None) -> int:
             scenario=args.scenario,
         )
         if resolution.goal is None:
+            reason_code = resolution.reason or "ambiguous_goal"
             payload = {
                 "success": False,
-                "reason": resolution.reason or "ambiguous_goal",
+                "reason": reason_code,
                 "explanation": resolution.explanation,
                 "candidates": list(resolution.candidates),
                 "instruction": args.instruction,
                 "steps_executed": 0,
+                "trace_path": str(args.trace_out) if args.trace_out is not None else None,
             }
+            if args.trace_out is not None:
+                args.trace_out.parent.mkdir(parents=True, exist_ok=True)
+                trace_event = {
+                    "event_type": "final",
+                    "seed": args.seed,
+                    "scenario": args.scenario,
+                    "backend_sha": backend_sha,
+                    "planner_mode": args.planner,
+                    "fault_source": fault_source,
+                    "step": 0,
+                    "success": False,
+                    "reason": reason_code,
+                    "steps_executed": 0,
+                    "pick_attempts": 0,
+                    "candidates": list(resolution.candidates),
+                }
+                args.trace_out.write_text(
+                    json.dumps(trace_event, ensure_ascii=False) + "\n",
+                    encoding="utf-8",
+                )
             print(json.dumps(payload, ensure_ascii=False))
             return 2
 

@@ -15,11 +15,18 @@ from .contracts import (
 )
 from .tool_catalog import ToolCatalog
 
-_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:->/-]{1,96}$")
+_SAFE_CODE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_SAFE_LOG_ITEM_RE = re.compile(r"^[A-Za-z0-9_.:()/>-]{1,96}$")
 
 
 def _safe_token(value: Any, default: str = "UNSPECIFIED") -> str:
-    if isinstance(value, str) and _SAFE_TOKEN_RE.fullmatch(value):
+    if isinstance(value, str) and _SAFE_CODE_RE.fullmatch(value):
+        return value
+    return default
+
+
+def _safe_log_item(value: Any, default: str = "step") -> str:
+    if isinstance(value, str) and _SAFE_LOG_ITEM_RE.fullmatch(value):
         return value
     return default
 
@@ -207,13 +214,21 @@ def analyze_failure(
                 recommended_action="stop_gripper_occupied",
                 explanation=f"Grasp failed while holding {held_id} with no recovery path.",
             )
-        if remaining_pick_attempts <= 0 or remaining_actions < 2:
+        if remaining_pick_attempts <= 0:
             return FailureAnalysis(
                 error_code=code,
                 category="fatal",
                 retryable=False,
                 recommended_action="stop_pick_budget_exhausted",
-                explanation="GRASP_FAILED occurred with no remaining pick/action budget to retry and place.",
+                explanation="GRASP_FAILED occurred with no remaining pick attempts.",
+            )
+        if remaining_actions < 2:
+            return FailureAnalysis(
+                error_code=code,
+                category="fatal",
+                retryable=False,
+                recommended_action="stop_action_budget_exhausted",
+                explanation="GRASP_FAILED occurred but remaining action budget (<2) cannot complete pick + place.",
             )
         return FailureAnalysis(
             error_code=code,
@@ -333,8 +348,8 @@ def build_final_report(
     region_raw = dest.get("region") if isinstance(dest, dict) else "?"
     region = _safe_token(region_raw, "unknown") if isinstance(region_raw, str) else "unknown"
     safe_reason = _safe_token(reason, "stopped")
-    safe_steps = tuple(_safe_token(s, "step") for s in steps_taken)
-    safe_recoveries = tuple(_safe_token(r, "recovery") for r in recovery_events)
+    safe_steps = tuple(_safe_log_item(s, "step") for s in steps_taken)
+    safe_recoveries = tuple(_safe_log_item(r, "recovery") for r in recovery_events)
 
     if success:
         headline = f"Goal satisfied: {target} placed in {region} and verified."
