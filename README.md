@@ -18,8 +18,8 @@ VLM-ready bounded agent loop and swappable plugin adapters for the SO-101 manipu
 
 ## Tech Stack
 - Python `>=3.12` (verified on `3.12.10` / Windows)
-- `pytest` (fast offline unit suite: **45/45 passed**)
-- `so101-oracle-backend` @ `234b140` + `mujoco 4.1.0` (full suite including 8 MuJoCo scenarios: **53/53 passed**)
+- `pytest` (fast offline unit suite: **48/48 passed**)
+- `so101-oracle-backend` @ `234b140` + `mujoco 4.1.0` (full suite including 8 MuJoCo scenarios: **56/56 passed**)
 
 ## Getting Started (Windows PowerShell)
 

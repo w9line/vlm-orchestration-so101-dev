@@ -277,8 +277,11 @@ class VLMPlanner:
             "temperature": self.config.temperature,
             "max_tokens": self.config.max_tokens,
         }
+        req_timeout_s = self.config.timeout_s
+        if context.remaining_timeout_s is not None:
+            req_timeout_s = max(0.001, min(self.config.timeout_s, float(context.remaining_timeout_s)))
         try:
-            response = self._transport(url, payload, self._headers(), self.config.timeout_s)
+            response = self._transport(url, payload, self._headers(), req_timeout_s)
         except (urllib.error.URLError, TimeoutError, OSError, PlannerTransportError) as exc:
             if isinstance(exc, PlannerTransportError):
                 raise

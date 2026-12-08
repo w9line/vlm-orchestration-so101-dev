@@ -144,6 +144,8 @@ def _validate_state_preconditions(call: ToolCall, goal: Goal, observation: dict[
     if call.tool == "release":
         if held_id is None or gripper != "holding":
             return "GRIPPER_EMPTY"
+        if held_id == goal_target:
+            return "RELEASE_TARGET_FORBIDDEN"
         return None
 
     return None
@@ -426,6 +428,7 @@ def run(
                 obs_seq=input_obs_seq,
                 plan=active_plan,
                 failure_analysis=last_failure_analysis,
+                remaining_timeout_s=max(0.001, limits.timeout_s - (time.monotonic() - start_monotonic)),
             )
             t0 = time.monotonic()
             try:
@@ -516,6 +519,7 @@ def run(
                 "MISSING_OBSERVATION_FIELDS",
                 "INVALID_OBSERVATION_OBJECTS",
                 "GOAL_UNGROUNDED",
+                "RELEASE_TARGET_FORBIDDEN",
             }:
                 reason = "invalid_state_precondition"
             else:
@@ -629,6 +633,7 @@ def run(
                 return _finish(True, "goal_satisfied")
             return _finish(False, "action_execution_error")
 
+        safe_status = _sanitize_code(act_res.status, "failed")
         err_dict = _safe_error_dict(act_res.error)
         failure_diag: FailureAnalysis | None = None
         if not act_res.success:
@@ -642,12 +647,14 @@ def run(
                 remaining_pick_attempts=max(0, limits.max_pick_attempts - pick_attempts),
             )
             last_failure_analysis = failure_diag
-            recovery_log.append(f"step{step_num}:{failure_diag.error_code}->{failure_diag.recommended_action}")
+            recovery_log.append(
+                f"step{step_num}:{_sanitize_code(failure_diag.error_code, 'ERROR')}->{_sanitize_code(failure_diag.recommended_action, 'replan')}"
+            )
         else:
             last_failure_analysis = None
 
         steps_taken_log.append(
-            f"{step_num}:{validated_call.tool}({act_res.status})"
+            f"{step_num}:{validated_call.tool}({safe_status})"
         )
 
         step_event = {
@@ -658,7 +665,7 @@ def run(
             "plan_version": active_plan.version if active_plan else None,
             "action_id": _sanitize_code(act_res.action_id, "unknown"),
             "tool_call": validated_call.to_dict(),
-            "status": _sanitize_code(act_res.status, "failed"),
+            "status": safe_status,
             "error": err_dict,
             "failure_analysis": failure_diag.to_dict() if failure_diag else None,
             "planning_ms": round(planning_ms, 2),
@@ -671,7 +678,7 @@ def run(
             "step": step_num,
             "action_id": _sanitize_code(act_res.action_id, "unknown"),
             "tool_call": validated_call.to_dict(),
-            "status": _sanitize_code(act_res.status, "failed"),
+            "status": safe_status,
             "error": err_dict,
             "failure_analysis": failure_diag.to_dict() if failure_diag else None,
             "verify_satisfied": goal_met,

@@ -337,6 +337,7 @@ class StepContext:
     obs_seq: int = 0
     plan: ExecutionPlan | None = None
     failure_analysis: FailureAnalysis | None = None
+    remaining_timeout_s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -354,8 +355,8 @@ class RunLimits:
             raise ValueError("max_actions must be >= 0")
         if self.max_pick_attempts < 0:
             raise ValueError("max_pick_attempts must be >= 0")
-        if self.timeout_s <= 0:
-            raise ValueError("timeout_s must be > 0")
+        if not math.isfinite(self.timeout_s) or self.timeout_s <= 0:
+            raise ValueError("timeout_s must be finite and > 0")
         if self.max_format_repairs < 0:
             raise ValueError("max_format_repairs must be >= 0")
 

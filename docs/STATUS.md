@@ -7,7 +7,7 @@
 - [x] **Этап 2 — MuJoCo-адаптер и полный цикл по схеме Miro (`3fbaa10` → `22cb904`):** подключён `so101-oracle-backend@234b1404f5febf08d888aa3992957b3b0c68f4e1`, добавлены `FailureAnalyzer` (включая перепланирование `OBJECT_LOST` несмотря на `retryable=False` в бэкенде), явный `ExecutionPlan`, авто-`release` чужого объекта в захвате, `obs_seq` в трассах и `FinalReport`.
 - [x] **Этап 3 — Обновлённый VLM-планировщик (`afd7ef7` → `5881f6c`):** `VLMPlanner` (`google/gemini-3.1-flash-lite` через RouterAI + резерв `local_qwen`) получает динамический каталог тулов (включая `release`), `active_plan`, `obs_seq`, `failure_analysis` и свежий PNG с камеры; `vlm_smoke.py` формирует список объектов сцены динамически.
 - [x] **Этап 4 — Расширенная проверка поведения, сбоев и реального MuJoCo (`4daeabe`):**
-  - **53/53 теста пройдены (`pytest -v`, 5.52 s):** `45/45` быстрых офлайн-тестов (`-m "not mujoco"`) + `8/8` интеграционных тестов в реальном MuJoCo:
+  - **56/56 тестов пройдены (`pytest -v`):** `48/48` быстрых офлайн-тестов (`-m "not mujoco"`) + `8/8` интеграционных тестов в реальном MuJoCo (включая все регрессии P1/P2: запрет отрицательных фраз, запрет `release` целевого куба, клемп таймаута VLM и жёсткая санитизация `ErrorInfo.code`/`FinalReport`):
     - разные цели на одной сцене `seed=0`: `red_cube_01 → left` и `yellow_cube_01 → right` (`goal_satisfied: true`);
     - разные seed: `seed=2` (`green_cube_01 → right`), `seed=3` (`red_cube_01 → left`), `seed=4` (`blue_cube_01 → right`);
     - **естественное восстановление в MuJoCo без инъекции:** `seed=4` (`yellow_cube_01 → left`, естественный `GRASP_FAILED` на 1-м захвате → повторный `pick` → `place` → `verify=true`, `fault_source=None`);

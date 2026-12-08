@@ -1,6 +1,7 @@
 """Explicit planning, failure diagnosis, replanning, and structured final reporting."""
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from .contracts import (
@@ -13,6 +14,14 @@ from .contracts import (
     ToolCall,
 )
 from .tool_catalog import ToolCatalog
+
+_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:->/-]{1,96}$")
+
+
+def _safe_token(value: Any, default: str = "UNSPECIFIED") -> str:
+    if isinstance(value, str) and _SAFE_TOKEN_RE.fullmatch(value):
+        return value
+    return default
 
 # Codes that are physically recoverable by re-observing and replanning even if the backend
 # omitted retryable=True (e.g. so101-oracle-backend@234b140 emits retryable=False on OBJECT_LOST).
@@ -166,10 +175,12 @@ def analyze_failure(
     remaining_pick_attempts: int,
 ) -> FailureAnalysis:
     """Diagnose an action failure against fresh observation and remaining budgets."""
-    code = error.code if error is not None else "UNKNOWN_ERROR"
+    code = _safe_token(error.code if error is not None else None, "UNKNOWN_ERROR")
     explicit_retryable = bool(error.retryable) if error is not None else False
-    held_id = observation_after.get("held_object_id")
-    target, _ = extract_goal_target_and_destination(goal)
+    held_raw = observation_after.get("held_object_id")
+    held_id = _safe_token(held_raw, "unknown_obj") if isinstance(held_raw, str) else None
+    target_raw, _ = extract_goal_target_and_destination(goal)
+    target = _safe_token(target_raw, "unknown_target") if isinstance(target_raw, str) else None
 
     if code == "GRASP_FAILED":
         if not explicit_retryable:
@@ -317,41 +328,47 @@ def build_final_report(
     last_failure: FailureAnalysis | None = None,
 ) -> FinalReport:
     """Build structured user-facing report ('сообщить о результате' or 'объяснись')."""
-    target, dest = extract_goal_target_and_destination(goal)
-    region = dest.get("region") if isinstance(dest, dict) else "?"
+    target_raw, dest = extract_goal_target_and_destination(goal)
+    target = _safe_token(target_raw, "target") if isinstance(target_raw, str) else "target"
+    region_raw = dest.get("region") if isinstance(dest, dict) else "?"
+    region = _safe_token(region_raw, "unknown") if isinstance(region_raw, str) else "unknown"
+    safe_reason = _safe_token(reason, "stopped")
+    safe_steps = tuple(_safe_token(s, "step") for s in steps_taken)
+    safe_recoveries = tuple(_safe_token(r, "recovery") for r in recovery_events)
+
     if success:
-        headline = f"Goal satisfied: {target or 'target'} placed in {region} and verified."
-        if not steps_taken:
+        headline = f"Goal satisfied: {target} placed in {region} and verified."
+        if not safe_steps:
             explanation = "Initial verify confirmed the target was already in place with gripper released."
-        elif recovery_events:
+        elif safe_recoveries:
             explanation = (
-                f"Completed in {len(steps_taken)} step(s) with recovery ({'; '.join(recovery_events)}). "
+                f"Completed in {len(safe_steps)} step(s) with recovery ({'; '.join(safe_recoveries)}). "
                 "Independent verify confirmed placement, stability, and gripper release."
             )
         else:
             explanation = (
-                f"Completed cleanly in {len(steps_taken)} step(s). "
+                f"Completed cleanly in {len(safe_steps)} step(s). "
                 "Independent verify confirmed placement, stability, and gripper release."
             )
         return FinalReport(
             status="goal_satisfied",
             headline=headline,
             explanation=explanation,
-            steps_taken=tuple(steps_taken),
-            recovery_events=tuple(recovery_events),
-            final_reason=reason,
+            steps_taken=safe_steps,
+            recovery_events=safe_recoveries,
+            final_reason=safe_reason,
         )
 
-    headline = f"Execution stopped ({reason})."
+    headline = f"Execution stopped ({safe_reason})."
     if last_failure is not None:
-        explanation = f"Stopped with reason={reason}: {last_failure.explanation}"
+        explanation = f"Stopped with reason={safe_reason}: {last_failure.explanation}"
     else:
-        explanation = f"Stopped with reason={reason} after {len(steps_taken)} action(s)."
+        explanation = f"Stopped with reason={safe_reason} after {len(safe_steps)} action(s)."
     return FinalReport(
         status="failed",
         headline=headline,
         explanation=explanation,
-        steps_taken=tuple(steps_taken),
-        recovery_events=tuple(recovery_events),
-        final_reason=reason,
+        steps_taken=safe_steps,
+        recovery_events=safe_recoveries,
+        final_reason=safe_reason,
     )

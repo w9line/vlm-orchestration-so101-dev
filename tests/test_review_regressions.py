@@ -257,3 +257,78 @@ def test_gripper_unknown_on_start_is_not_confirmed_release_and_missing_fields_bl
     res_missing = run(goal, _ScriptedPlanner([Decision.tool_call("pick", {"target": "red_cube_01"})]), _MissingFieldsPlugin())
     assert res_missing.success is False
     assert res_missing.reason == "invalid_state_precondition"
+
+
+def test_p2_negated_instruction_is_rejected_without_motion() -> None:
+    from orchestrator.goal_resolver import resolve_goal_from_observation
+
+    obs = {
+        "gripper": "open",
+        "held_object_id": None,
+        "objects": [{"id": "red_cube_01", "color": "red", "kind": "cube", "region": "right"}],
+    }
+    for phrase in ("Don't move the red cube left", "Do not move red_cube_01 to left", "Не трогай красный кубик влево"):
+        res = resolve_goal_from_observation(phrase, obs)
+        assert res.goal is None
+        assert res.reason == "unsupported_goal"
+
+
+def test_p2_release_target_object_forbidden_and_nan_timeout_rejected() -> None:
+    with pytest.raises(ValueError):
+        RunLimits(timeout_s=float("nan"))
+
+    plugin = MockOraclePlugin(seed=0, enable_release=True)
+    plugin._held_object_id = "red_cube_01"
+    plugin._gripper = "holding"
+    plugin._objects["red_cube_01"]["held"] = True
+    goal = build_transfer_goal("Move red_cube_01 to left", "red_cube_01", "left")
+
+    # Hallucinated release when holding the GOAL target itself must be blocked!
+    result = run(goal, _ScriptedPlanner([Decision.tool_call("release", {})]), plugin)
+    assert result.success is False
+    assert result.reason == "invalid_state_precondition"
+    assert plugin.motion_calls == []
+
+
+def test_p2_vlm_request_timeout_clamped_to_remaining_budget_and_trace_sanitizes_raw_error_code(tmp_path: Path) -> None:
+    seen_timeouts: list[float] = []
+
+    def _spy_transport(url: str, payload: dict[str, Any], headers: dict[str, str], timeout_s: float) -> dict[str, Any]:
+        seen_timeouts.append(timeout_s)
+        return {"choices": [{"message": {"content": '{"type":"tool_call","tool":"pick","arguments":{"target":"red_cube_01"}}'}}]}
+
+    class _MaliciousCodePlugin(MockOraclePlugin):
+        def invoke_tool(self, name: str, arguments: dict[str, Any]) -> ToolResult:
+            if name == "pick":
+                self.motion_calls.append((name, arguments))
+                return ToolResult(
+                    action_id="bad-1",
+                    tool="pick",
+                    success=False,
+                    status="failed",
+                    duration_ms=1.0,
+                    error=ErrorInfo(
+                        code="RAW_SECRET sk-leak-marker data:image/png;base64,AAA",
+                        message="raw msg",
+                        retryable=False,
+                    ),
+                )
+            return super().invoke_tool(name, arguments)
+
+    cfg = VLMConfig(base_url="https://routerai.ru/api/v1", model="google/gemini-3.1-flash-lite", timeout_s=60.0)
+    planner = VLMPlanner(cfg, transport=_spy_transport)
+    trace_file = tmp_path / "sanitized_code.jsonl"
+
+    result = run(
+        build_transfer_goal("Move red_cube_01 to left", "red_cube_01", "left"),
+        planner,
+        _MaliciousCodePlugin(),
+        limits=RunLimits(max_actions=6, max_pick_attempts=2, timeout_s=5.0),
+        trace_path=trace_file,
+    )
+
+    assert result.success is False
+    assert seen_timeouts and seen_timeouts[0] <= 5.0
+    trace_text = trace_file.read_text(encoding="utf-8")
+    assert "sk-leak-marker" not in trace_text
+    assert "data:image/png;base64" not in trace_text

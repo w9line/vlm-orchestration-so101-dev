@@ -33,6 +33,14 @@ _UNSUPPORTED_PATTERNS: tuple[str, ...] = (
     r"толкн",
 )
 
+_NEGATION_PATTERNS: tuple[str, ...] = (
+    r"\bdon'?t\b",
+    r"\bdo\s+not\b",
+    r"\bnever\b",
+    r"\bavoid\b",
+    r"(?<!\w)не\s+(?:трогай|двигай|переноси|бери|клад|ставь|перемещай)",
+)
+
 
 @dataclass(frozen=True)
 class GoalResolution:
@@ -78,6 +86,13 @@ def resolve_goal_from_observation(
         )
 
     text = re.sub(r"\s+", " ", raw.lower())
+    for neg in _NEGATION_PATTERNS:
+        if re.search(neg, text):
+            return GoalResolution(
+                goal=None,
+                reason="unsupported_goal",
+                explanation=f"Negated instruction {raw!r} is rejected to prevent unintended motion.",
+            )
     for pat in _UNSUPPORTED_PATTERNS:
         if re.search(pat, text):
             return GoalResolution(
