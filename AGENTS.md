@@ -15,13 +15,14 @@
 - `orchestrator/failure_analysis.py` — классификация сбоев (`GRASP_FAILED`, `OBJECT_LOST` независимо от флага `retryable` в бэкенде, `GRIPPER_OCCUPIED` с авто-`release`), перепланирование (`build_plan`) и структурированный отчёт (`FinalReport`).
 - `orchestrator/loop.py` — полный цикл по схеме Miro (`tool_catalog` → `observe` → `goal_check` → `verify` → `plan` → цикл шагов с проверкой схемы, инвариантов сцены и дедлайна → свежее `observe` + `verify` → `FailureAnalyzer`/переплан → `FinalReport`) с необязательным хуком `on_event` для live-панели.
 - `orchestrator/planners/` — `DeterministicPlanner` (офлайн/бейзлайн) и `VLMPlanner` (`google/gemini-3.1-flash-lite` через RouterAI + резерв `local_qwen`).
+- `orchestrator/roles/` — контракты 6 ролей VLM (`TaskPlan`, `ToolPlan`, `StepAssessment`, `RecoveryDecision`, `MissionAssessment`, `SubtaskAssessment`), по-ролевая маршрутизация (`RoleRoutingConfig`, `VLMRoleClient`) и офлайн `DeterministicRoleDecider`.
 - `demo/` — локальный тестовый стенд (`127.0.0.1:8765`, один worker MuJoCo, живые камеры `Front`/`Wrist`, SSE-поток событий, таймлайн восстановления и `FinalReport`).
 
 ## Разнесение зон ответственности (4 участника)
 
 | Участник | Зона ответственности | Владеемые пути | Не трогать без согласования |
 | --- | --- | --- | --- |
-| **Артём** (Antigravity + Codex) | Агентный цикл, каталог тулов, GoalResolver, FailureAnalyzer, CLI, VLM-планировщик, локальный стенд | `orchestrator/`, `demo/`, `tests/test_contracts_and_loop.py`, `tests/test_demo_server.py`, `tests/test_recovery.py`, `tests/test_review_regressions.py`, `tests/test_stage*.py`, `tests/test_vlm_planner.py` | `benchmarks/scenarios/`, `benchmarks/reports/` |
+| **Артём** (Antigravity + Codex) | Агентный цикл, каталог тулов, GoalResolver, FailureAnalyzer, CLI, VLM-планировщик, контракты 6 ролей, локальный стенд | `orchestrator/`, `orchestrator/roles/`, `demo/`, `tests/test_contracts_and_loop.py`, `tests/test_demo_server.py`, `tests/test_recovery.py`, `tests/test_review_regressions.py`, `tests/test_roles_contracts_and_routing.py`, `tests/test_stage*.py`, `tests/test_vlm_planner.py` | `benchmarks/scenarios/`, `benchmarks/reports/` |
 | **Влад** | Адаптер симулятора, протокол сбоев, снимки, возможности бэкенда | `plugins/oracle.py`, `tests/test_oracle_integration.py` | `orchestrator/loop.py`, `orchestrator/contracts.py` |
 | **Ваня** | Постановка целей, сопоставимые сценарии, согласование метрики с Miro | `benchmarks/scenarios/`, раздел метрик в `docs/STATUS.md` | `orchestrator/`, `plugins/` |
 | **Миша** | Независимые прогоны, отчёты, материалы для защиты | `benchmarks/reports/`, сценарии демо | `orchestrator/`, `plugins/` |
