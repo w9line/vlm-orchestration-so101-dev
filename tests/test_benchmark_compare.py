@@ -181,6 +181,40 @@ def test_benchmark_compare_does_not_count_natural_grasp_failed_as_injected_fault
     assert summary_n["deterministic"]["natural_fault_episodes"] == 1
 
 
+def test_benchmark_compare_vlm_transport_error_does_not_count_as_natural_fault() -> None:
+    from typing import Any
+    from benchmarks.compare import run_single_episode, summarize_results
+    from orchestrator.planners.vlm import VLMConfig, VLMPlanner
+
+    def _net_fail(*_args: Any) -> dict[str, Any]:
+        raise TimeoutError("upstream network timeout")
+
+    planner = VLMPlanner(
+        VLMConfig(base_url="https://routerai.ru/api/v1", model="google/gemini-3.1-flash-lite", frame_mode="none"),
+        transport=_net_fail,
+    )
+    row = run_single_episode(
+        mode="vlm_single",
+        seed=0,
+        instruction="Move red_cube_01 to left",
+        fault_mode="grasp_failed",
+        backend="mock",
+        planner_override=planner,
+    )
+    summary = summarize_results([row])
+    assert row["reason"] == "vlm_transport_error"
+    assert row["failure_domain"] == "network"
+    assert row["fault_triggered"] is False
+    assert row["natural_fault_triggered"] is False
+    assert row["natural_errors"] == []
+    assert row["observed_errors"] == ["VLM_TRANSPORT_ERROR"]
+    assert summary["vlm_single"]["natural_fault_episodes"] == 0
+    assert summary["vlm_single"]["network_failures"] == 1
+    assert summary["vlm_single"]["faults_triggered"] == 0
+    assert summary["vlm_single"]["no_target_fault_episodes"] == 1
+
+
+
 
 
 @pytest.mark.mujoco

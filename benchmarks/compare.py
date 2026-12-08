@@ -157,14 +157,31 @@ def _count_deterministic_roles(events: tuple[dict[str, Any], ...]) -> int:
     return sum(1 for ev in events if ev.get("event_type") == "role_decision")
 
 
+_PHYSICAL_EXECUTION_ERROR_CODES = frozenset(
+    {
+        "GRASP_FAILED",
+        "OBJECT_LOST",
+        "PLACEMENT_FAILED",
+        "UNSTABLE_PLACEMENT",
+        "RELEASE_FAILED",
+        "TARGET_UNREACHABLE",
+        "GRIPPER_OCCUPIED",
+        "GRIPPER_EMPTY",
+        "NO_FREE_SPACE",
+        "OBJECT_NOT_FOUND",
+        "AMBIGUOUS_TARGET",
+    }
+)
+
+
 def _extract_fault_signals(
     events: tuple[dict[str, Any], ...],
     fault_mode: FaultMode,
 ) -> tuple[bool, bool, list[str], list[str], list[str]]:
-    """Distinguish scheduled synthetic faults (`synthetic_interface_fault=True`) from natural failures."""
+    """Distinguish scheduled synthetic faults from natural execution failures (excluding network/model step errors)."""
     all_codes: list[str] = []
     injected_codes: list[str] = []
-    natural_codes: list[str] = []
+    natural_execution_codes: list[str] = []
 
     for ev in events:
         if ev.get("event_type") == "step" and isinstance(ev.get("error"), dict):
@@ -181,13 +198,13 @@ def _extract_fault_signals(
             )
             if is_injected:
                 injected_codes.append(code)
-            else:
-                natural_codes.append(code)
+            elif code in _PHYSICAL_EXECUTION_ERROR_CODES:
+                natural_execution_codes.append(code)
 
     target_code = {"grasp_failed": "GRASP_FAILED", "object_lost": "OBJECT_LOST"}.get(fault_mode)
     target_triggered = bool(target_code and target_code in injected_codes)
-    natural_triggered = bool(natural_codes)
-    return target_triggered, natural_triggered, all_codes, injected_codes, natural_codes
+    natural_triggered = bool(natural_execution_codes)
+    return target_triggered, natural_triggered, all_codes, injected_codes, natural_execution_codes
 
 
 def _default_model_label(mode: CompareMode) -> str:
@@ -482,15 +499,23 @@ def summarize_results(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
         unknown_cost_eps = sum(1 for x in items if not x.get("cost_known", False))
         known_costs = [float(x["cost_rub"]) for x in items if x.get("cost_known") and x.get("cost_rub") is not None]
         partial_costs = [float(x.get("reported_cost_rub", 0.0)) for x in items]
+        faults_triggered = sum(1 for x in items if x.get("fault_triggered"))
+        passed_after_fault = sum(
+            1 for x in items if x.get("fault_triggered") and x.get("success") and x.get("goal_satisfied")
+        )
         summary[mode] = {
             "total": len(items),
+            "scheduled": len(items),
             "passed": passed,
             "pass_rate": round(passed / len(items), 4) if items else 0.0,
-            "faults_triggered": sum(1 for x in items if x.get("fault_triggered")),
-            "passed_after_target_fault": sum(
-                1 for x in items if x.get("fault_triggered") and x.get("success") and x.get("goal_satisfied")
-            ),
+            "faults_triggered": faults_triggered,
+            "passed_after_target_fault": passed_after_fault,
+            "no_target_fault_episodes": len(items) - faults_triggered,
             "natural_fault_episodes": sum(1 for x in items if x.get("natural_fault_triggered")),
+            "technical_retries": sum(int(x.get("format_repairs", 0)) for x in items),
+            "network_failures": sum(1 for x in items if x.get("failure_domain") == "network"),
+            "model_failures": sum(1 for x in items if x.get("failure_domain") == "model"),
+            "physical_failures": sum(1 for x in items if x.get("failure_domain") == "physical"),
             "avg_elapsed_ms": round(statistics.mean(latencies), 2) if latencies else 0.0,
             "p50_elapsed_ms": round(statistics.median(latencies), 2) if latencies else 0.0,
             "total_http_requests": sum(int(x["http_requests"]) for x in items),
