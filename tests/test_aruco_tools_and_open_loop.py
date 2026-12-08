@@ -27,6 +27,7 @@ class _FakeArucoPlugin(RobotPlugin):
         self.calibrated = False
         self.held: str | None = None
         self.placed_in_box = False
+        self.last_placed_object: str | None = None
         self._rgb_b64 = base64.b64encode(bytes([120, 40, 40] * 16)).decode("ascii")
 
     def list_tools(self) -> list[ToolSpec]:
@@ -60,6 +61,11 @@ class _FakeArucoPlugin(RobotPlugin):
                     "required": ["target_id"],
                     "additionalProperties": False,
                 },
+            ),
+            ToolSpec(
+                name="verify_placement",
+                description="[verification] Verify last placed cube in box",
+                input_schema={"type": "object", "properties": {}, "additionalProperties": False},
             ),
             ToolSpec(
                 name="get_frame",
@@ -129,9 +135,15 @@ class _FakeArucoPlugin(RobotPlugin):
         if name == "place":
             if self.held is None:
                 return _err("NOT_HOLDING", "Nothing held", retryable=True)
+            placed = self.held
             self.held = None
             self.placed_in_box = True
-            return _ok({"placement_verified": True})
+            self.last_placed_object = placed
+            return _ok({"placement_verified": True, "object_id": placed})
+        if name == "verify_placement":
+            if not self.placed_in_box or self.last_placed_object is None:
+                return _err("PLACEMENT_FAILED", "no_recent_placement_to_verify", retryable=False)
+            return _ok({"placement_verified": True, "object_id": self.last_placed_object, "reason": "stable_inside_safe_region"})
         return _err("UNKNOWN_TOOL", name, retryable=False)
 
     def admin_reset(self, *, seed: int = 0, scenario: str = "tabletop") -> None:
@@ -180,11 +192,93 @@ def test_open_tool_loop_completes_calibrate_pick_place_with_validation_recovery(
 
     assert result.success is True
     assert result.reason == "goal_satisfied"
+    assert result.final_verify["goal_satisfied"] is True
+    assert result.final_verify["source"] == "verify_placement"
+    assert result.final_verify["verified_object"] == "red"
     assert plugin.calibrated is True
     assert plugin.placed_in_box is True
     step_events = [e for e in events if e.get("event_type") == "step"]
     assert any(e.get("status") == "rejected" for e in step_events)
+    assert any(e.get("event_type") == "verify_check" and e["verify"]["goal_satisfied"] is True for e in events)
     assert len(client.call_history) == 5
+
+
+def test_open_tool_loop_rejects_fake_finish_with_zero_motions() -> None:
+    plugin = _FakeArucoPlugin()
+
+    def _transport(_url: str, _payload: dict[str, Any], _headers: dict[str, str], _timeout: float) -> dict[str, Any]:
+        return _resp({"type": "finish", "success": True, "reason": "goal_satisfied", "summary": "Already done!"})
+
+    client = OpenToolVLMClient(
+        VLMConfig(base_url="https://example.test/v1", model="test-vlm", api_key="sk-test", frame_mode="none"),
+        transport=_transport,
+    )
+    events: list[dict[str, Any]] = []
+    result = run_open_tool_loop(
+        instruction="Положи красный кубик в зелёную коробку",
+        client=client,
+        plugin=plugin,
+        limits=OpenToolLimits(max_actions=10, max_pick_attempts=5, timeout_s=30.0),
+        on_event=events.append,
+    )
+
+    assert result.success is False
+    assert result.reason == "unverified_finish"
+    assert result.steps_executed == 0
+    assert result.final_verify["goal_satisfied"] is False
+    assert result.final_verify["status"] == "unverified"
+    assert result.final_report.status == "stopped"
+    assert any(e.get("event_type") == "verify_check" and e["verify"]["goal_satisfied"] is False for e in events)
+
+
+def test_open_tool_loop_rejects_finish_when_cube_remains_on_table_or_wrong_color() -> None:
+    # Case A: calibrate only, cube remains on table -> verify_placement fails
+    plugin_a = _FakeArucoPlugin()
+    decisions_a = iter(
+        [
+            {"type": "tool_call", "tool": "calibrate", "arguments": {}, "rationale": "cal"},
+            {"type": "finish", "success": True, "reason": "goal_satisfied", "summary": "Claimed success"},
+        ]
+    )
+    client_a = OpenToolVLMClient(
+        VLMConfig(base_url="https://example.test/v1", model="test-vlm", api_key="sk-test", frame_mode="none"),
+        transport=lambda *_a: _resp(next(decisions_a)),
+    )
+    res_a = run_open_tool_loop(
+        instruction="Положи красный кубик в зелёную коробку",
+        client=client_a,
+        plugin=plugin_a,
+        limits=OpenToolLimits(max_actions=5, max_pick_attempts=2, timeout_s=30.0),
+    )
+    assert res_a.success is False
+    assert res_a.reason == "unverified_finish"
+    assert res_a.final_verify["goal_satisfied"] is False
+
+    # Case B: wrong cube ("blue") placed when "red" was requested
+    plugin_b = _FakeArucoPlugin()
+    decisions_b = iter(
+        [
+            {"type": "tool_call", "tool": "calibrate", "arguments": {}, "rationale": "cal"},
+            {"type": "tool_call", "tool": "pick", "arguments": {"object_id": "blue"}, "rationale": "wrong cube"},
+            {"type": "tool_call", "tool": "place", "arguments": {"target_id": "box"}, "rationale": "place blue"},
+            {"type": "finish", "success": True, "reason": "goal_satisfied", "summary": "Placed"},
+        ]
+    )
+    client_b = OpenToolVLMClient(
+        VLMConfig(base_url="https://example.test/v1", model="test-vlm", api_key="sk-test", frame_mode="none"),
+        transport=lambda *_a: _resp(next(decisions_b)),
+    )
+    res_b = run_open_tool_loop(
+        instruction="Положи красный кубик в зелёную коробку",
+        client=client_b,
+        plugin=plugin_b,
+        limits=OpenToolLimits(max_actions=6, max_pick_attempts=2, timeout_s=30.0),
+    )
+    assert res_b.success is False
+    assert res_b.reason == "unverified_finish"
+    assert res_b.final_verify["goal_satisfied"] is False
+    assert res_b.final_verify["expected_object"] == "red"
+    assert res_b.final_verify["verified_object"] == "blue"
 
 
 def test_open_tool_loop_enforces_pick_budget() -> None:
@@ -339,7 +433,49 @@ def test_demo_server_aruco_open_tools_mode_and_ui(monkeypatch: pytest.MonkeyPatc
         assert any(e.get("event_type") == "role_decision" and e.get("role") == "open_vlm" for e in events)
         final_ev = [e for e in events if e.get("event_type") == "final"][-1]
         assert final_ev["success"] is True
+        assert final_ev["verify"]["goal_satisfied"] is True
         assert final_ev["vlm_stats"]["http_requests"] == 4
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_demo_server_env_key_bound_to_provider_host_and_health_reports_aruco_sha(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from plugins.aruco_tools import get_aruco_tools_sha
+
+    monkeypatch.delenv("MTR_API_KEY", raising=False)
+    monkeypatch.delenv("MTR_BASE_URL", raising=False)
+    monkeypatch.setenv("ROUTERAI_API_KEY", "sk-env-routerai-bound-only")
+    monkeypatch.setenv("ROUTERAI_BASE_URL", "https://routerai.ru/api/v1")
+
+    srv = create_server(host="127.0.0.1", port=0, default_backend="aruco")
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        code_h, health = _http_json(f"{base}/api/health")
+        assert code_h == 200
+        assert health["default_backend"] == "aruco"
+        assert health["backend_sha"] == get_aruco_tools_sha()
+        assert health["backend_sha"] != "234b1404f5febf08d888aa3992957b3b0c68f4e1"
+
+        # Changing vlm_base_url to another host WITHOUT explicit api_key must be rejected (never send .env key to foreign host)
+        for mode, backend in (("vlm_open_tools", "aruco"), ("vlm_roles", "oracle"), ("vlm", "oracle")):
+            code_bad, err_bad = _http_json(
+                f"{base}/api/runs",
+                method="POST",
+                body={
+                    "instruction": "Move red cube to box",
+                    "backend": backend,
+                    "planner_mode": mode,
+                    "vlm_base_url": "https://evil.example/v1",
+                },
+            )
+            assert code_bad == 400
+            assert err_bad["error"] == "invalid_request"
+            assert "sk-env-routerai-bound-only" not in json.dumps(err_bad)
     finally:
         srv.shutdown()
         srv.server_close()
@@ -349,21 +485,58 @@ def test_demo_server_aruco_open_tools_mode_and_ui(monkeypatch: pytest.MonkeyPatc
 def test_aruco_tools_plugin_adapter_real_mujoco_pick_and_place() -> None:
     from plugins.aruco_tools import ArucoToolsPluginAdapter, find_aruco_tools_root
 
-    if find_aruco_tools_root() is None:
+    try:
+        find_aruco_tools_root()
+    except FileNotFoundError:
         pytest.skip("so101_ArUco-tools sibling repo not installed")
 
+    # Case 1: Model claims finish(success=true) while red cube is still on the table -> MUST NOT be green
+    plugin_fake = ArucoToolsPluginAdapter(seed=0)
+    try:
+        client_fake = OpenToolVLMClient(
+            VLMConfig(base_url="https://example.test/v1", model="test-vlm", api_key="sk-test", frame_mode="none"),
+            transport=lambda *_a: _resp({"type": "finish", "success": True, "reason": "goal_satisfied", "summary": "fake"}),
+        )
+        res_fake = run_open_tool_loop(
+            instruction="Положи красный кубик в зелёную коробку",
+            client=client_fake,
+            plugin=plugin_fake,
+            limits=OpenToolLimits(max_actions=6, max_pick_attempts=2, timeout_s=60.0),
+        )
+        assert res_fake.success is False
+        assert res_fake.reason == "unverified_finish"
+        assert res_fake.final_verify["goal_satisfied"] is False
+    finally:
+        plugin_fake.close()
+
+    # Case 2: Real calibrate -> pick(red) -> place(box) -> finish(success=true) -> independent verify_placement passes
     plugin = ArucoToolsPluginAdapter(seed=0)
     try:
         tools = {t.name for t in plugin.list_tools()}
-        assert {"calibrate", "observe", "locate", "pick", "place", "move_to", "move_small", "get_frame"} <= tools
-        obs = plugin.invoke_tool("observe", {})
-        assert obs.success is True
-        cal = plugin.invoke_tool("calibrate", {})
-        assert cal.success is True
-        pick = plugin.invoke_tool("pick", {"object_id": "red"})
-        assert pick.success is True
-        place = plugin.invoke_tool("place", {"target_id": "box"})
-        assert place.success is True
+        assert {"calibrate", "observe", "locate", "pick", "place", "verify_placement", "move_to", "move_small", "get_frame"} <= tools
+        decisions = iter(
+            [
+                {"type": "tool_call", "tool": "calibrate", "arguments": {}, "rationale": "cal"},
+                {"type": "tool_call", "tool": "pick", "arguments": {"object_id": "red"}, "rationale": "pick red"},
+                {"type": "tool_call", "tool": "place", "arguments": {"target_id": "box"}, "rationale": "place in box"},
+                {"type": "finish", "success": True, "reason": "goal_satisfied", "summary": "done"},
+            ]
+        )
+        client_real = OpenToolVLMClient(
+            VLMConfig(base_url="https://example.test/v1", model="test-vlm", api_key="sk-test", frame_mode="none"),
+            transport=lambda *_a: _resp(next(decisions)),
+        )
+        res_real = run_open_tool_loop(
+            instruction="Положи красный кубик в зелёную коробку",
+            client=client_real,
+            plugin=plugin,
+            limits=OpenToolLimits(max_actions=8, max_pick_attempts=3, timeout_s=120.0),
+        )
+        assert res_real.success is True
+        assert res_real.reason == "goal_satisfied"
+        assert res_real.final_verify["goal_satisfied"] is True
+        assert res_real.final_verify["source"] == "verify_placement"
+        assert res_real.final_verify["verified_object"] == "red"
         frame = plugin.invoke_tool("get_frame", {"camera": "front"})
         assert frame.success is True
         assert frame.output["width"] == 1280

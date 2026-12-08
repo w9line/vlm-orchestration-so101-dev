@@ -1167,6 +1167,16 @@
           cls = ev.verify?.goal_satisfied ? "ok" : "info";
           title = `Начальная проверка (verify): ${ev.verify?.status || "unknown"}`;
           details = `obs_seq=${ev.obs_seq} · gripper_released=${ev.verify?.gripper_released}`;
+        } else if (et === "verify_check") {
+          const v = ev.verify || {};
+          cls = v.goal_satisfied ? "ok" : "warn";
+          title = v.goal_satisfied
+            ? `Независимая проверка (${v.source || "verify"}): ПОДТВЕРЖДЕНО`
+            : `Независимая проверка (${v.source || "verify"}): НЕ ПОДТВЕРЖДЕНО (${v.status || "unverified"})`;
+          details = `obs_seq=${ev.obs_seq ?? "?"}` + (v.expected_object ? ` · ожидался=${esc(v.expected_object)}` : "") + (v.verified_object ? ` · проверен=${esc(v.verified_object)}` : "");
+          if (v.detail) {
+            diagHtml = `<div class="ev-diag">${esc(v.detail)}</div>`;
+          }
         } else if (et === "plan_created" || et === "plan_updated") {
           cls = et === "plan_updated" ? "warn" : "info";
           title = et === "plan_created" ? `Создан план v${ev.plan?.version}` : `Перепланирование v${ev.plan?.version}`;
@@ -1506,6 +1516,7 @@
             "role_decision",
             "tool_catalog",
             "initial_check",
+            "verify_check",
             "plan_created",
             "plan_updated",
             "step",

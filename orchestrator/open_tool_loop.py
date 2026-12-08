@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 import urllib.error
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from ._step_executor import safe_trace_value, sanitize_code, write_trace
 from .contracts import (
@@ -38,12 +39,124 @@ OPEN_TOOL_SYSTEM_PROMPT = (
     "Rules:\n"
     "- Use ONLY tools from `allowed_tools` and match each tool's JSON Schema strictly (types, enums, min/max bounds, no extra keys).\n"
     "- If `scene_state.calibrated` is false and `calibrate` is in `allowed_tools`, call `calibrate` first before any motion.\n"
-    "- Inspect `scene_state`, `recent_steps`, and the attached camera image BEFORE deciding every step.\n"
-    "- Trust the live camera image for visual completion checks: the simulator's HSV color detector can miss a cube already resting inside the green box (especially the green cube inside the green box, causing `place` to return `PLACEMENT_FAILED` or `pick`/`locate` to return `OBJECT_NOT_FOUND`).\n"
-    "- If the attached camera image clearly shows the target object is ALREADY inside the target box and the gripper is empty/open after `place`, DO NOT call `move_to`, `release`, `pick`, `locate`, or `observe` again — immediately return `finish` with `success: true` and `reason: \"goal_satisfied\"`.\n"
-    "- If a tool genuinely fails and the camera image confirms the goal is NOT yet achieved (e.g. cube still on table after `GRASP_FAILED`), retry or adjust strategy (`pick`, `move_to`, `move_small`, `grip`, `set_gripper`, `release`) within remaining budgets.\n"
-    "- Return `finish` with `success: true` ONLY when the user's instruction is genuinely achieved according to the live camera image and/or tool verification; otherwise return `finish` with `success: false` if infeasible."
+    "- Inspect `scene_state`, `recent_steps`, and any attached camera image BEFORE deciding every step.\n"
+    "- If a tool fails with a retryable or physical error (e.g. GRASP_FAILED), re-observe or adjust strategy (`pick`, `move_to`, `move_small`, `grip`, `set_gripper`, `release`) within remaining budgets.\n"
+    "- Return `finish` with `success: true` ONLY after the target action has actually succeeded and been verified (e.g. `place` / `verify_placement`); the orchestrator always runs an independent verification check on fresh state before accepting success. Otherwise return `finish` with `success: false` if infeasible."
 )
+
+_BOX_COLOR_PHRASE_RE = re.compile(
+    r"\b(?:зел[её]н[а-я]*|green)\s+(?:коробк[а-я]*|контейнер[а-я]*|корзин[а-я]*|ящик[а-я]*|box|bin|container)\b",
+    flags=re.IGNORECASE,
+)
+_BOX_DEST_RE = re.compile(
+    r"\b(?:коробк[а-я]*|контейнер[а-я]*|корзин[а-я]*|ящик[а-я]*|box|bin|container)\b",
+    flags=re.IGNORECASE,
+)
+_COLOR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("red", re.compile(r"\b(?:red|красн[а-я]*)\b", flags=re.IGNORECASE)),
+    ("green", re.compile(r"\b(?:green|зел[её]н[а-я]*)\b", flags=re.IGNORECASE)),
+    ("blue", re.compile(r"\b(?:blue|син[а-я]*|голуб[а-я]*)\b", flags=re.IGNORECASE)),
+    ("yellow", re.compile(r"\b(?:yellow|ж[её]лт[а-я]*)\b", flags=re.IGNORECASE)),
+)
+
+
+def extract_aruco_goal(instruction: str) -> tuple[str | None, str | None]:
+    """Extract (target_object, destination) from RU/EN tabletop box-transfer instructions."""
+    text = str(instruction or "").strip()
+    has_box = bool(_BOX_DEST_RE.search(text))
+    cleaned = _BOX_COLOR_PHRASE_RE.sub(" box ", text)
+    matched_colors = [color for color, pat in _COLOR_PATTERNS if pat.search(cleaned)]
+    target_obj = matched_colors[0] if len(matched_colors) == 1 else None
+    destination = "box" if has_box else None
+    return target_obj, destination
+
+
+def _verify_open_tool_finish(
+    *,
+    instruction: str,
+    plugin: RobotPlugin,
+    allowed_map: dict[str, ToolSpec],
+    actions_executed: int,
+    fresh_obs: dict[str, Any] | None,
+) -> tuple[bool, str, dict[str, Any]]:
+    """Independently verify a model's `finish(success=true)` claim on fresh simulator state."""
+    expected_obj, expected_dest = extract_aruco_goal(instruction)
+    if actions_executed <= 0:
+        return (
+            False,
+            "unverified_finish",
+            {
+                "status": "unverified",
+                "goal_satisfied": False,
+                "model_claimed_success": True,
+                "source": "independent_verifier",
+                "expected_object": expected_obj,
+                "destination": expected_dest,
+                "detail": "Ни одно действие робота не выполнялось; заявление модели не подтверждено.",
+            },
+        )
+
+    if expected_obj is not None and expected_dest == "box" and "verify_placement" in allowed_map:
+        ver_res = plugin.invoke_tool("verify_placement", {})
+        out = ver_res.output if isinstance(ver_res.output, dict) else {}
+        placed_ok = bool(ver_res.success and out.get("placement_verified") is True)
+        verified_obj = out.get("object_id")
+        obj_matches = verified_obj == expected_obj
+        held_clear = not isinstance(fresh_obs, dict) or fresh_obs.get("held_object_id") is None
+
+        if placed_ok and obj_matches and held_clear:
+            return (
+                True,
+                "goal_satisfied",
+                {
+                    "status": "satisfied",
+                    "goal_satisfied": True,
+                    "model_claimed_success": True,
+                    "source": "verify_placement",
+                    "expected_object": expected_obj,
+                    "verified_object": verified_obj,
+                    "destination": "box",
+                    "detail": str(out.get("reason") or "placement_verified"),
+                },
+            )
+
+        if ver_res.error is not None:
+            detail = f"verify_placement={ver_res.error.code}: {ver_res.error.message}"
+        elif placed_ok and not obj_matches:
+            detail = f"verify_placement подтвердил объект '{verified_obj}', а требовался '{expected_obj}'."
+        elif not held_clear:
+            detail = "Захват всё ещё удерживает объект после завершения."
+        else:
+            detail = f"verify_placement не подтвердил размещение '{expected_obj}' в 'box'."
+
+        return (
+            False,
+            "unverified_finish",
+            {
+                "status": "unverified",
+                "goal_satisfied": False,
+                "model_claimed_success": True,
+                "source": "verify_placement",
+                "expected_object": expected_obj,
+                "verified_object": verified_obj,
+                "destination": "box",
+                "detail": detail,
+            },
+        )
+
+    return (
+        False,
+        "unverified_finish",
+        {
+            "status": "unverified",
+            "goal_satisfied": False,
+            "model_claimed_success": True,
+            "source": "none",
+            "expected_object": expected_obj,
+            "destination": expected_dest,
+            "detail": "Отсутствует независимая проверка результата для данной команды; зелёный verify не выставлен.",
+        },
+    )
 
 
 @dataclass(frozen=True)
@@ -265,14 +378,29 @@ def run_open_tool_loop(
             except Exception:  # noqa: BLE001
                 pass
 
-    def _finish(success: bool, reason: str, summary: str = "") -> RunResult:
+    def _finish(
+        success: bool,
+        reason: str,
+        summary: str = "",
+        *,
+        verify_payload: dict[str, Any] | None = None,
+        report_status: Literal["completed", "failed", "stopped"] | None = None,
+        headline_override: str | None = None,
+    ) -> RunResult:
         safe_reason = sanitize_code(reason, "stopped")
-        headline = summary or (
+        verify_obj = dict(verify_payload) if verify_payload is not None else {
+            "status": "satisfied" if success else "unsatisfied",
+            "goal_satisfied": bool(success),
+        }
+        headline = headline_override or summary or (
             f"Задача выполнена ({safe_reason})." if success else f"Остановлено ({safe_reason})."
         )
         explanation = summary or f"Stopped with reason={safe_reason} after {actions_executed} action(s)."
+        status_final: Literal["completed", "failed", "stopped"] = (
+            report_status if report_status is not None else ("completed" if success else "failed")
+        )
         report = FinalReport(
-            status="completed" if success else "failed",
+            status=status_final,
             headline=headline,
             explanation=explanation,
             steps_taken=tuple(steps_taken),
@@ -293,10 +421,7 @@ def run_open_tool_loop(
             "pick_attempts": pick_attempts,
             "obs_seq": obs_seq,
             "observation": current_obs,
-            "verify": {
-                "status": "satisfied" if success else "unsatisfied",
-                "goal_satisfied": success,
-            },
+            "verify": verify_obj,
             "final_report": report.to_dict(),
             "elapsed_ms": round((time.monotonic() - start_mono) * 1000.0, 2),
         }
@@ -442,7 +567,54 @@ def run_open_tool_loop(
         )
 
         if kind == "finish":
-            return _finish(bool(decision["success"]), str(decision["reason"]), str(decision.get("summary") or ""))
+            model_summary = str(decision.get("summary") or "").strip()
+            if not bool(decision["success"]):
+                return _finish(
+                    False,
+                    str(decision["reason"]),
+                    model_summary,
+                    verify_payload={
+                        "status": "unsatisfied",
+                        "goal_satisfied": False,
+                        "model_claimed_success": False,
+                        "source": "model_stop",
+                    },
+                )
+            _phase("post_verify", actions_executed, "Независимая проверка результата на свежем состоянии")
+            fresh_obs = _refresh_obs()
+            verified_ok, ver_reason, ver_info = _verify_open_tool_finish(
+                instruction=instruction,
+                plugin=plugin,
+                allowed_map=allowed_map,
+                actions_executed=actions_executed,
+                fresh_obs=fresh_obs,
+            )
+            _emit(
+                {
+                    "run_id": run_id,
+                    "event_type": "verify_check",
+                    "step": actions_executed,
+                    "obs_seq": obs_seq,
+                    "verify": ver_info,
+                }
+            )
+            if verified_ok:
+                return _finish(
+                    True,
+                    ver_reason,
+                    model_summary or f"Независимая проверка подтвердила: {ver_info.get('detail', 'ok')}.",
+                    verify_payload=ver_info,
+                )
+            detail = str(ver_info.get("detail") or "Итог не подтверждён.")
+            expl = f"Модель сообщила о завершении ({model_summary or decision['reason']}), но независимая проверка не подтвердила результат: {detail}"
+            return _finish(
+                False,
+                ver_reason,
+                expl,
+                verify_payload=ver_info,
+                report_status="stopped",
+                headline_override="Модель сообщила о завершении, но итог не подтверждён",
+            )
 
         tool_name = str(decision["tool"])
         tool_args = dict(decision["arguments"])

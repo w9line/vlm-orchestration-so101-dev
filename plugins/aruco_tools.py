@@ -12,6 +12,37 @@ from orchestrator.contracts import ErrorInfo, ToolResult, ToolSpec
 
 ARUCO_TOOLS_SHA = "d905a23"
 
+
+def get_aruco_tools_sha(aruco_root: str | Path | None = None) -> str:
+    """Read the short git HEAD SHA of the local `so101_ArUco-tools` checkout (fallback: ARUCO_TOOLS_SHA)."""
+    try:
+        root = Path(aruco_root).resolve() if aruco_root else find_aruco_tools_root()
+        git_dir = root / ".git"
+        head_file = git_dir / "HEAD"
+        if not head_file.is_file():
+            return ARUCO_TOOLS_SHA
+        head_txt = head_file.read_text(encoding="utf-8").strip()
+        if head_txt.startswith("ref: "):
+            ref_path = git_dir / head_txt[5:].strip()
+            if ref_path.is_file():
+                commit = ref_path.read_text(encoding="utf-8").strip()
+                if len(commit) >= 7:
+                    return commit[:7]
+            packed = git_dir / "packed-refs"
+            if packed.is_file():
+                ref_name = head_txt[5:].strip()
+                for line in packed.read_text(encoding="utf-8").splitlines():
+                    if not line or line.startswith("#") or line.startswith("^"):
+                        continue
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1] == ref_name and len(parts[0]) >= 7:
+                        return parts[0][:7]
+        elif len(head_txt) >= 7:
+            return head_txt[:7]
+    except Exception:  # noqa: BLE001
+        pass
+    return ARUCO_TOOLS_SHA
+
 _MOTION_TOOL_NAMES = frozenset(
     {
         "calibrate",
@@ -147,6 +178,7 @@ class ArucoToolsPluginAdapter:
     ) -> None:
         aruco_dir = Path(aruco_root).resolve() if aruco_root else find_aruco_tools_root()
         asset_dir = Path(assets_root).resolve() if assets_root else find_so101_assets_root()
+        self.backend_sha = get_aruco_tools_sha(aruco_dir)
 
         if str(aruco_dir) not in sys.path:
             sys.path.insert(0, str(aruco_dir))

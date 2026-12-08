@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, urlparse
 import uuid
 
 from orchestrator.contracts import PINNED_ORACLE_BACKEND_SHA, RunLimits
-from plugins.aruco_tools import ARUCO_TOOLS_SHA
+from plugins.aruco_tools import get_aruco_tools_sha
 from orchestrator.goal_resolver import resolve_goal_from_observation
 from orchestrator.loop import run as run_orchestrator_loop
 from orchestrator.open_tool_loop import OpenToolLimits, OpenToolVLMClient, run_open_tool_loop
@@ -373,6 +373,7 @@ class DemoSessionManager:
         self._preview_cache: dict[tuple[str, int], tuple[dict[str, bytes], dict[str, Any] | None]] = {}
 
     def status(self) -> dict[str, Any]:
+        aruco_sha = get_aruco_tools_sha()
         with self._state_lock:
             return {
                 "ok": True,
@@ -380,8 +381,8 @@ class DemoSessionManager:
                 "active_run_id": self._busy_run_id,
                 "default_backend": self._default_backend,
                 "available_backends": ["aruco", "oracle"],
-                "backend_sha": ARUCO_TOOLS_SHA if self._default_backend == "aruco" else PINNED_ORACLE_BACKEND_SHA,
-                "backend_shas": {"aruco": ARUCO_TOOLS_SHA, "oracle": PINNED_ORACLE_BACKEND_SHA},
+                "backend_sha": aruco_sha if self._default_backend == "aruco" else PINNED_ORACLE_BACKEND_SHA,
+                "backend_shas": {"aruco": aruco_sha, "oracle": PINNED_ORACLE_BACKEND_SHA},
                 "vlm_model": os.getenv("ROUTERAI_MODEL") or os.getenv("MTR_MODEL") or DEFAULT_ROUTERAI_MODEL,
                 "vlm_base_url": os.getenv("ROUTERAI_BASE_URL") or os.getenv("MTR_BASE_URL") or DEFAULT_ROUTERAI_URL,
                 "vlm_key_configured": _vlm_key_configured(),
@@ -504,9 +505,18 @@ class DemoSessionManager:
         runtime_model = raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else None
 
         is_vlm_mode = planner_mode in {"vlm", "vlm_roles", "vlm_open_tools"}
-        has_any_key = bool(runtime_api_key or _vlm_key_configured())
-        if is_vlm_mode and self._planner_factory is None and not has_any_key:
-            raise ValueError("Задайте API-ключ VLM в форме стенда (или через ROUTERAI_API_KEY / .env)")
+        resolved_vlm_cfg: VLMConfig | None = None
+        if is_vlm_mode and self._planner_factory is None:
+            resolved_vlm_cfg = VLMConfig.from_env(
+                profile="routerai",
+                base_url=runtime_base_url,
+                model=runtime_model,
+                api_key=runtime_api_key,
+                frame_mode=frame_mode,
+                timeout_s=min(60.0, float(timeout_s)),
+            )
+            if not resolved_vlm_cfg.api_key:
+                raise ValueError("Задайте API-ключ VLM в форме стенда (или через ROUTERAI_API_KEY / .env)")
 
         run_id = uuid.uuid4().hex[:12]
         # Never persist raw API keys inside state.params or SSE/JSONL outputs.
@@ -523,9 +533,17 @@ class DemoSessionManager:
             "max_actions": max_actions,
             "max_pick_attempts": max_pick_attempts,
             "timeout_s": float(timeout_s),
-            "vlm_model": runtime_model or os.getenv("ROUTERAI_MODEL") or os.getenv("MTR_MODEL") or DEFAULT_ROUTERAI_MODEL,
-            "vlm_base_url": runtime_base_url or os.getenv("ROUTERAI_BASE_URL") or os.getenv("MTR_BASE_URL") or DEFAULT_ROUTERAI_URL,
-            "key_source": "form" if runtime_api_key else ("env" if _vlm_key_configured() else "factory"),
+            "vlm_model": (
+                resolved_vlm_cfg.model
+                if resolved_vlm_cfg is not None
+                else (runtime_model or os.getenv("ROUTERAI_MODEL") or os.getenv("MTR_MODEL") or DEFAULT_ROUTERAI_MODEL)
+            ),
+            "vlm_base_url": (
+                resolved_vlm_cfg.base_url
+                if resolved_vlm_cfg is not None
+                else (runtime_base_url or os.getenv("ROUTERAI_BASE_URL") or os.getenv("MTR_BASE_URL") or DEFAULT_ROUTERAI_URL)
+            ),
+            "key_source": "form" if runtime_api_key else ("env" if resolved_vlm_cfg is not None else "factory"),
         }
         state = DemoRunState(run_id=run_id, params=params)
 
@@ -543,7 +561,7 @@ class DemoSessionManager:
 
         worker = threading.Thread(
             target=self._run_episode_worker,
-            args=(state, runtime_api_key, runtime_base_url, runtime_model),
+            args=(state, resolved_vlm_cfg),
             name=f"so101-demo-{run_id}",
             daemon=True,
         )
@@ -557,9 +575,7 @@ class DemoSessionManager:
     def _run_episode_worker(
         self,
         state: DemoRunState,
-        runtime_api_key: str | None = None,
-        runtime_base_url: str | None = None,
-        runtime_model: str | None = None,
+        resolved_vlm_cfg: VLMConfig | None = None,
     ) -> None:
         params = state.params
         speed = float(params["playback_speed"])
@@ -667,16 +683,8 @@ class DemoSessionManager:
                     if self._planner_factory is not None:
                         ot_client = self._planner_factory("vlm_open_tools", params["frame_mode"], plugin)
                     else:
-                        effective_key = runtime_api_key or os.getenv("ROUTERAI_API_KEY") or os.getenv("MTR_API_KEY")
-                        vlm_cfg = VLMConfig(
-                            base_url=params["vlm_base_url"].rstrip("/"),
-                            model=params["vlm_model"],
-                            api_key=effective_key,
-                            auth_mode="bearer" if effective_key else "none",
-                            frame_mode=params["frame_mode"],
-                            timeout_s=min(60.0, params["timeout_s"]),
-                        )
-                        ot_client = OpenToolVLMClient(vlm_cfg)
+                        assert resolved_vlm_cfg is not None
+                        ot_client = OpenToolVLMClient(resolved_vlm_cfg)
 
                     ot_limits = OpenToolLimits(
                         max_actions=params["max_actions"],
@@ -740,28 +748,20 @@ class DemoSessionManager:
                     if self._planner_factory is not None:
                         decider = self._planner_factory("vlm_roles", params["frame_mode"], plugin)
                     else:
-                        if runtime_api_key or runtime_base_url or runtime_model:
-                            effective_key = runtime_api_key or os.getenv("ROUTERAI_API_KEY") or os.getenv("MTR_API_KEY")
-                            base_url = params["vlm_base_url"].rstrip("/")
-                            model_id = params["vlm_model"]
-                            routes = {
-                                role: RoleRoute(
-                                    role=role,
-                                    base_url=base_url,
-                                    model=model_id,
-                                    api_key=effective_key,
-                                    auth_mode="bearer" if effective_key else "none",
-                                    frame_mode=params["frame_mode"] if role == "step_verify" else "none",
-                                    timeout_s=min(60.0, params["timeout_s"]),
-                                )
-                                for role in ALL_ROLES
-                            }
-                            routing = RoleRoutingConfig(routes=routes)
-                        else:
-                            routing = RoleRoutingConfig.from_env(
-                                profile="routerai",
+                        assert resolved_vlm_cfg is not None
+                        routes = {
+                            role: RoleRoute(
+                                role=role,
+                                base_url=resolved_vlm_cfg.base_url,
+                                model=resolved_vlm_cfg.model,
+                                api_key=resolved_vlm_cfg.api_key,
+                                auth_mode=resolved_vlm_cfg.auth_mode,
+                                frame_mode=params["frame_mode"] if role == "step_verify" else "none",
                                 timeout_s=min(60.0, params["timeout_s"]),
-                            ).with_override("step_verify", frame_mode=params["frame_mode"])
+                            )
+                            for role in ALL_ROLES
+                        }
+                        routing = RoleRoutingConfig(routes=routes)
                         decider = VLMRoleClient(routing, frame_provider=_fetch_frame)
 
                     wf_limits = WorkflowLimits(
@@ -866,25 +866,9 @@ class DemoSessionManager:
                 if self._planner_factory is not None:
                     planner = self._planner_factory(params["planner_mode"], params["frame_mode"], plugin)
                 elif params["planner_mode"] == "vlm":
-                    if runtime_api_key or runtime_base_url or runtime_model:
-                        effective_key = runtime_api_key or os.getenv("ROUTERAI_API_KEY") or os.getenv("MTR_API_KEY")
-                        vlm_cfg = VLMConfig(
-                            base_url=params["vlm_base_url"].rstrip("/"),
-                            model=params["vlm_model"],
-                            api_key=effective_key,
-                            auth_mode="bearer" if effective_key else "none",
-                            frame_mode=params["frame_mode"],
-                            timeout_s=min(60.0, params["timeout_s"]),
-                        )
-                    else:
-                        vlm_cfg = VLMConfig.from_env(
-                            profile="routerai",
-                            frame_mode=params["frame_mode"],
-                            timeout_s=min(60.0, params["timeout_s"]),
-                        )
-
+                    assert resolved_vlm_cfg is not None
                     planner = VLMPlanner(
-                        vlm_cfg,
+                        resolved_vlm_cfg,
                         frame_provider=_fetch_frame if params["frame_mode"] != "none" else None,
                     )
                 else:
