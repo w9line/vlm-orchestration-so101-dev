@@ -38,9 +38,11 @@ OPEN_TOOL_SYSTEM_PROMPT = (
     "Rules:\n"
     "- Use ONLY tools from `allowed_tools` and match each tool's JSON Schema strictly (types, enums, min/max bounds, no extra keys).\n"
     "- If `scene_state.calibrated` is false and `calibrate` is in `allowed_tools`, call `calibrate` first before any motion.\n"
-    "- Inspect `scene_state`, `recent_steps`, and any attached camera image before deciding.\n"
-    "- If a tool fails with a retryable or physical error (e.g. GRASP_FAILED), re-observe or adjust strategy (`pick`, `move_to`, `move_small`, `grip`, `set_gripper`, `release`) within remaining budgets.\n"
-    "- Return `finish` with `success: true` ONLY when the user's instruction is genuinely achieved according to observations/verification; otherwise return `finish` with `success: false` if infeasible."
+    "- Inspect `scene_state`, `recent_steps`, and the attached camera image BEFORE deciding every step.\n"
+    "- Trust the live camera image for visual completion checks: the simulator's HSV color detector can miss a cube already resting inside the green box (especially the green cube inside the green box, causing `place` to return `PLACEMENT_FAILED` or `pick`/`locate` to return `OBJECT_NOT_FOUND`).\n"
+    "- If the attached camera image clearly shows the target object is ALREADY inside the target box and the gripper is empty/open after `place`, DO NOT call `move_to`, `release`, `pick`, `locate`, or `observe` again — immediately return `finish` with `success: true` and `reason: \"goal_satisfied\"`.\n"
+    "- If a tool genuinely fails and the camera image confirms the goal is NOT yet achieved (e.g. cube still on table after `GRASP_FAILED`), retry or adjust strategy (`pick`, `move_to`, `move_small`, `grip`, `set_gripper`, `release`) within remaining budgets.\n"
+    "- Return `finish` with `success: true` ONLY when the user's instruction is genuinely achieved according to the live camera image and/or tool verification; otherwise return `finish` with `success: false` if infeasible."
 )
 
 

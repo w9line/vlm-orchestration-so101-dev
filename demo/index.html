@@ -821,6 +821,7 @@
       let activeEs = null;
       let currentBusy = false;
       let serverHasKey = false;
+      let backendShas = { aruco: "d905a23", oracle: "234b140" };
       let eventCount = 0;
       let liveHttpCount = 0;
       let liveCostRub = 0.0;
@@ -1380,6 +1381,8 @@
         if (forceInstruction || !$("instructionInput").dataset.edited) {
           $("instructionInput").value = presets[0].cmd;
         }
+        const sha = backendShas[backend] || "unknown";
+        $("backendShaPill").textContent = `${backend}: ${String(sha).slice(0, 7)}`;
       }
 
       async function refreshHealth() {
@@ -1387,10 +1390,16 @@
           const resp = await fetch("/api/health");
           if (!resp.ok) return;
           const h = await resp.json();
-          $("backendShaPill").textContent = `sha: ${String(h.backend_sha || "unknown").slice(0, 7)}`;
+          if (h.backend_shas && typeof h.backend_shas === "object") {
+            backendShas = { ...backendShas, ...h.backend_shas };
+          }
           if (h.default_backend && !$("backendSelect").dataset.edited && (h.default_backend === "aruco" || h.default_backend === "oracle")) {
             $("backendSelect").value = h.default_backend;
             syncBackendUi(false);
+          } else {
+            const cur = $("backendSelect").value || h.default_backend || "aruco";
+            const sha = backendShas[cur] || h.backend_sha || "unknown";
+            $("backendShaPill").textContent = `${cur}: ${String(sha).slice(0, 7)}`;
           }
           if (h.vlm_model && !$("vlmModelInput").dataset.edited) {
             $("vlmModelInput").value = h.vlm_model;

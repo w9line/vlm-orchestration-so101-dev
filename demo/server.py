@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, urlparse
 import uuid
 
 from orchestrator.contracts import PINNED_ORACLE_BACKEND_SHA, RunLimits
+from plugins.aruco_tools import ARUCO_TOOLS_SHA
 from orchestrator.goal_resolver import resolve_goal_from_observation
 from orchestrator.loop import run as run_orchestrator_loop
 from orchestrator.open_tool_loop import OpenToolLimits, OpenToolVLMClient, run_open_tool_loop
@@ -379,7 +380,8 @@ class DemoSessionManager:
                 "active_run_id": self._busy_run_id,
                 "default_backend": self._default_backend,
                 "available_backends": ["aruco", "oracle"],
-                "backend_sha": PINNED_ORACLE_BACKEND_SHA,
+                "backend_sha": ARUCO_TOOLS_SHA if self._default_backend == "aruco" else PINNED_ORACLE_BACKEND_SHA,
+                "backend_shas": {"aruco": ARUCO_TOOLS_SHA, "oracle": PINNED_ORACLE_BACKEND_SHA},
                 "vlm_model": os.getenv("ROUTERAI_MODEL") or os.getenv("MTR_MODEL") or DEFAULT_ROUTERAI_MODEL,
                 "vlm_base_url": os.getenv("ROUTERAI_BASE_URL") or os.getenv("MTR_BASE_URL") or DEFAULT_ROUTERAI_URL,
                 "vlm_key_configured": _vlm_key_configured(),
