@@ -60,9 +60,27 @@ _COLOR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+_NEGATION_RE = re.compile(
+    r"(?:"
+    r"\b(?:do\s+not|don['’]t|never|avoid|refuse\s+to)\b"
+    r"|\bnot\s+(?:put|place|move|pick|touch|grab|drop|lift|transfer)\b"
+    r"|\bне\s+(?:надо|нужно|следует|клади(?:те)?|ставь(?:те)?|переноси(?:те)?|перемещай(?:те)?|трогай(?:те)?|бери(?:те)?|двигай(?:те)?|убирай(?:те)?|помещай(?:те)?|поднимай(?:те)?|хватай(?:те)?)\b"
+    r"|\bничего\s+не\b"
+    r")",
+    flags=re.IGNORECASE,
+)
+
+
+def has_negated_instruction(instruction: str) -> bool:
+    """Return True when the instruction forbids/negates manipulation."""
+    return bool(_NEGATION_RE.search(str(instruction or "").strip()))
+
+
 def extract_aruco_goal(instruction: str) -> tuple[str | None, str | None]:
-    """Extract (target_object, destination) from RU/EN tabletop box-transfer instructions."""
+    """Extract (target_object, destination) from positive RU/EN tabletop box-transfer instructions."""
     text = str(instruction or "").strip()
+    if has_negated_instruction(text):
+        return None, None
     has_box = bool(_BOX_DEST_RE.search(text))
     cleaned = _BOX_COLOR_PHRASE_RE.sub(" box ", text)
     matched_colors = [color for color, pat in _COLOR_PATTERNS if pat.search(cleaned)]
@@ -102,7 +120,9 @@ def _verify_open_tool_finish(
         placed_ok = bool(ver_res.success and out.get("placement_verified") is True)
         verified_obj = out.get("object_id")
         obj_matches = verified_obj == expected_obj
-        held_clear = not isinstance(fresh_obs, dict) or fresh_obs.get("held_object_id") is None
+        obs_available = isinstance(fresh_obs, dict)
+        has_held_field = obs_available and ("held_object_id" in fresh_obs)
+        held_clear = has_held_field and (fresh_obs["held_object_id"] is None)
 
         if placed_ok and obj_matches and held_clear:
             return (
@@ -124,6 +144,10 @@ def _verify_open_tool_finish(
             detail = f"verify_placement={ver_res.error.code}: {ver_res.error.message}"
         elif placed_ok and not obj_matches:
             detail = f"verify_placement подтвердил объект '{verified_obj}', а требовался '{expected_obj}'."
+        elif not obs_available:
+            detail = "Свежее наблюдение (observe) недоступно; итог не подтверждён."
+        elif not has_held_field:
+            detail = "В свежем наблюдении (observe) отсутствует поле held_object_id; итог не подтверждён."
         elif not held_clear:
             detail = "Захват всё ещё удерживает объект после завершения."
         else:
@@ -482,6 +506,21 @@ def run_open_tool_loop(
     _phase("observing", 0, "Начальное наблюдение (ArUco RGB)")
     if _refresh_obs() is None:
         return _finish(False, "backend_unavailable", "Начальное наблюдение завершилось ошибкой.")
+
+    if has_negated_instruction(instruction):
+        return _finish(
+            False,
+            "negated_instruction",
+            "Команда содержит отрицание (запрет действия); манипулятор остановлен до начала движения.",
+            verify_payload={
+                "status": "unsatisfied",
+                "goal_satisfied": False,
+                "source": "instruction_guard",
+                "detail": "Команда содержит отрицание; движения не выполнялись.",
+            },
+            report_status="stopped",
+            headline_override="Команда отклонена до запуска (отрицание / запрет действия)",
+        )
 
     while True:
         remaining_s = limits.timeout_s - (time.monotonic() - start_mono)

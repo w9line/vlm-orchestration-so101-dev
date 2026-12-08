@@ -14,7 +14,13 @@ import pytest
 import demo.server as demo_server
 from demo.server import create_server
 from orchestrator.contracts import ErrorInfo, RobotPlugin, ToolResult, ToolSpec
-from orchestrator.open_tool_loop import OpenToolLimits, OpenToolVLMClient, run_open_tool_loop
+from orchestrator.open_tool_loop import (
+    OpenToolLimits,
+    OpenToolVLMClient,
+    _verify_open_tool_finish,
+    extract_aruco_goal,
+    run_open_tool_loop,
+)
 from orchestrator.planners.vlm import VLMConfig
 
 
@@ -281,6 +287,118 @@ def test_open_tool_loop_rejects_finish_when_cube_remains_on_table_or_wrong_color
     assert res_b.final_verify["verified_object"] == "blue"
 
 
+def test_open_tool_loop_rejects_unavailable_observe_and_missing_held_object_id() -> None:
+    plugin = _FakeArucoPlugin()
+    plugin.calibrated = True
+    plugin.placed_in_box = True
+    plugin.last_placed_object = "red"
+    allowed_map = {s.name: s for s in plugin.list_tools() if s.name != "get_frame"}
+
+    # Direct check: fresh_obs=None must NOT pass even when verify_placement=True
+    ok_none, reason_none, info_none = _verify_open_tool_finish(
+        instruction="Положи красный кубик в зелёную коробку",
+        plugin=plugin,
+        allowed_map=allowed_map,
+        actions_executed=3,
+        fresh_obs=None,
+    )
+    assert ok_none is False
+    assert reason_none == "unverified_finish"
+    assert info_none["goal_satisfied"] is False
+    assert info_none["status"] == "unverified"
+
+    # Direct check: fresh_obs={} (missing held_object_id) must NOT pass even when verify_placement=True
+    ok_empty, reason_empty, info_empty = _verify_open_tool_finish(
+        instruction="Положи красный кубик в зелёную коробку",
+        plugin=plugin,
+        allowed_map=allowed_map,
+        actions_executed=3,
+        fresh_obs={},
+    )
+    assert ok_empty is False
+    assert reason_empty == "unverified_finish"
+    assert info_empty["goal_satisfied"] is False
+    assert info_empty["status"] == "unverified"
+
+    # End-to-end loop check: observe fails on the final verification call -> stays unverified
+    class _FailFinalObservePlugin(_FakeArucoPlugin):
+        def __init__(self) -> None:
+            super().__init__()
+            self._obs_calls = 0
+
+        def invoke_tool(self, name: str, arguments: dict[str, Any]) -> ToolResult:
+            if name == "observe":
+                self._obs_calls += 1
+                if self._obs_calls >= 5:
+                    return ToolResult(
+                        action_id="fake_obs_fail",
+                        tool="observe",
+                        status="failed",
+                        success=False,
+                        error=ErrorInfo(code="OBSERVE_FAILED", message="camera offline", retryable=True),
+                        duration_ms=1.0,
+                    )
+            return super().invoke_tool(name, arguments)
+
+    flaky_plugin = _FailFinalObservePlugin()
+    decisions = iter(
+        [
+            {"type": "tool_call", "tool": "calibrate", "arguments": {}, "rationale": "cal"},
+            {"type": "tool_call", "tool": "pick", "arguments": {"object_id": "red"}, "rationale": "pick"},
+            {"type": "tool_call", "tool": "place", "arguments": {"target_id": "box"}, "rationale": "place"},
+            {"type": "finish", "success": True, "reason": "goal_satisfied", "summary": "done"},
+        ]
+    )
+    client = OpenToolVLMClient(
+        VLMConfig(base_url="https://example.test/v1", model="test-vlm", api_key="sk-test", frame_mode="none"),
+        transport=lambda *_a: _resp(next(decisions)),
+    )
+    res = run_open_tool_loop(
+        instruction="Положи красный кубик в зелёную коробку",
+        client=client,
+        plugin=flaky_plugin,
+        limits=OpenToolLimits(max_actions=8, max_pick_attempts=3, timeout_s=30.0),
+    )
+    assert res.success is False
+    assert res.reason == "unverified_finish"
+    assert res.final_verify["goal_satisfied"] is False
+
+
+def test_open_tool_loop_blocks_negated_instructions_with_zero_motions() -> None:
+    assert extract_aruco_goal("Do not put the red cube in the box") == (None, None)
+    assert extract_aruco_goal("Don't move red cube to box") == (None, None)
+    assert extract_aruco_goal("Не клади красный кубик в зелёную коробку") == (None, None)
+    assert extract_aruco_goal("Не трогай красный кубик") == (None, None)
+    assert extract_aruco_goal("Положи красный кубик в зелёную коробку") == ("red", "box")
+
+    for cmd in ("Do not put the red cube in the box", "Не клади красный кубик в зелёную коробку"):
+        plugin = _FakeArucoPlugin()
+        transport_called = False
+
+        def _transport(*_a: Any) -> dict[str, Any]:
+            nonlocal transport_called
+            transport_called = True
+            return _resp({"type": "tool_call", "tool": "pick", "arguments": {"object_id": "red"}, "rationale": "oops"})
+
+        client = OpenToolVLMClient(
+            VLMConfig(base_url="https://example.test/v1", model="test-vlm", api_key="sk-test", frame_mode="none"),
+            transport=_transport,
+        )
+        res = run_open_tool_loop(
+            instruction=cmd,
+            client=client,
+            plugin=plugin,
+            limits=OpenToolLimits(max_actions=8, max_pick_attempts=3, timeout_s=30.0),
+        )
+        assert res.success is False
+        assert res.reason == "negated_instruction"
+        assert res.steps_executed == 0
+        assert res.pick_attempts == 0
+        assert res.final_verify["goal_satisfied"] is False
+        assert res.final_report.status == "stopped"
+        assert transport_called is False
+
+
 def test_open_tool_loop_enforces_pick_budget() -> None:
     plugin = _FakeArucoPlugin(fail_picks={1, 2, 3})
 
@@ -506,6 +624,18 @@ def test_aruco_tools_plugin_adapter_real_mujoco_pick_and_place() -> None:
         assert res_fake.success is False
         assert res_fake.reason == "unverified_finish"
         assert res_fake.final_verify["goal_satisfied"] is False
+
+        # Negated instruction on real ArUco plugin -> zero motions before any VLM call
+        res_neg = run_open_tool_loop(
+            instruction="Do not put the red cube in the box",
+            client=client_fake,
+            plugin=plugin_fake,
+            limits=OpenToolLimits(max_actions=6, max_pick_attempts=2, timeout_s=60.0),
+        )
+        assert res_neg.success is False
+        assert res_neg.reason == "negated_instruction"
+        assert res_neg.steps_executed == 0
+        assert res_neg.final_verify["goal_satisfied"] is False
     finally:
         plugin_fake.close()
 
