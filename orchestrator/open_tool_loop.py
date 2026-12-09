@@ -60,7 +60,7 @@ TASK_DECOMPOSE_SYSTEM_PROMPT = (
     "Available cubes on the table: red, green, blue, yellow.\n"
     "Available verifiable subtask kinds:\n"
     '- "box": put a specific cube (`object_id`) into the green box/bin/container (`destination="box"`, `support_id=null`).\n'
-    '- "zone": move/place a specific cube (`object_id`) into a table zone (`destination="left"|"center"|"right"`, `support_id=null`).\n'
+    '- "zone": move/place a specific cube (`object_id`) into a table zone (`destination="left"|"center"|"right"|"left_front"|"center_front"|"right_front"|"left_middle"|"center_middle"|"right_middle"|"left_back"|"center_back"|"right_back"`, `support_id=null`). Use `"left"`/`"center"`/`"right"` for plain left/center/right requests; use `*_front` / `*_middle` / `*_back` only when depth (near robot / middle / front camera edge) is specified.\n'
     '- "stack": place one specific cube (`object_id`) on top of another cube (`support_id`, `destination=null`).\n'
     "Rules:\n"
     '- If the instruction forbids or negates touching/moving cubes (e.g. "не трогай", "запрещаю", "оставь кубик в покое", "do not move", "leave every cube alone"), return status="negated" with subtasks=[].\n'
@@ -69,7 +69,7 @@ TASK_DECOMPOSE_SYSTEM_PROMPT = (
     "- If the instruction contains 1 to 6 clear sequential tasks (connected by 'и', 'а потом', 'затем', commas, 'and', 'then', etc.), decompose ALL of them in exact user order into `subtasks` (s1, s2, ...) and return status=\"ok\".\n"
     "- NEVER drop later subtasks. NEVER substitute a different cube color than requested.\n"
     "Return EXACTLY ONE JSON object with NO extra text:\n"
-    '{"status":"ok"|"negated"|"ambiguous"|"unsupported","subtasks":[{"subtask_id":"s1","kind":"box"|"zone"|"stack","object_id":"red"|"green"|"blue"|"yellow","destination":"box"|"left"|"center"|"right"|null,"support_id":"red"|"green"|"blue"|"yellow"|null,"description":"<short description>"}],"reason":"<short explanation>"}'
+    '{"status":"ok"|"negated"|"ambiguous"|"unsupported","subtasks":[{"subtask_id":"s1","kind":"box"|"zone"|"stack","object_id":"red"|"green"|"blue"|"yellow","destination":"box"|"left"|"center"|"right"|"left_front"|"center_front"|"right_front"|"left_middle"|"center_middle"|"right_middle"|"left_back"|"center_back"|"right_back"|null,"support_id":"red"|"green"|"blue"|"yellow"|null,"description":"<short description>"}],"reason":"<short explanation>"}'
 )
 
 ARUCO_TOOL_PLAN_PROMPT = (
@@ -82,7 +82,7 @@ ARUCO_TOOL_PLAN_PROMPT = (
     "- Match each tool's JSON Schema strictly (argument names, enums, numeric bounds, no extra keys).\n"
     "- If `scene_state.calibrated` is false and `calibrate` is in `allowed_tools`, make `calibrate({})` your first step.\n"
     "- If empty-handed and calibrated, plan `pick` then placement; if already holding the target cube, plan placement directly.\n"
-    "- For `zone` (`left`/`center`/`right`), prefer `place_left`, `place_center`, or `place_right` over arbitrary `place_in_sector`.\n"
+    "- For `zone` (`left`/`center`/`right`), prefer `place_left`, `place_center`, or `place_right` over arbitrary `place_in_sector`; for explicit 3x3 sector names (`left_front`, `left_middle`, `right_back`, etc.), call `place_in_sector(sector=...)`.\n"
     "- For `stack`, pick `object_id` then call `stack_cube(target_object_id=support_id)` or `place(target_id=support_id)`.\n"
     "- For `box`, pick `object_id` then call `place(target_id=\"box\")`.\n"
     "- If `replan_reason` mentions `TARGET_UNREACHABLE` or `LOCALIZATION_FAILED`, plan `home({})` FIRST before retrying.\n"
@@ -102,11 +102,12 @@ ARUCO_STEP_VERIFY_PROMPT = (
 
 ARUCO_RECOVERY_PROMPT = (
     "You are Role 4 (recovery) of the 6-role SO-101 orchestrator.\n"
-    "A robot step failed. Recommend bounded recovery from `error_code`, `retryable`, `failed_call`, `step_assessment`, `state_after`, and remaining budgets.\n"
+    "A robot step failed. Recommend bounded recovery from `error_code`, `retryable`, `failed_call`, `step_assessment`, `state_after`, `consecutive_same_errors`, and remaining budgets.\n"
     "Return EXACTLY ONE JSON object with NO extra text and exact keys:\n"
     '{"action":"retry_step"|"replan_subtask"|"escalate"|"stop","reason_code":"<snake_case>","suggested_tool_hint":null|"<tool_name>"}\n'
     "Rules:\n"
-    "- For `TARGET_UNREACHABLE` or `LOCALIZATION_FAILED`, choose `replan_subtask` with `suggested_tool_hint=\"home\"`.\n"
+    "- For the FIRST `TARGET_UNREACHABLE` or `LOCALIZATION_FAILED`, choose `replan_subtask` with `suggested_tool_hint=\"home\"`.\n"
+    "- If `error_code` is `TARGET_UNREACHABLE` or `LOCALIZATION_FAILED` and `consecutive_same_errors >= 2`, return `action=\"stop\"` (target is genuinely unreachable).\n"
     "- For `GRASP_FAILED`, `PLACEMENT_FAILED`, or `OBJECT_NOT_FOUND` while budgets remain, choose `replan_subtask` (with hint e.g. `pick`, `observe`, or `place`).\n"
     "- Never propose `retry_step` for placement when `state_after.held_object_id` is null (`replan_subtask` to `pick` instead).\n"
     "- If remaining pick/action budget is exhausted or failure is fatal, return `action=\"stop\"`."
@@ -133,7 +134,22 @@ ARUCO_MISSION_VERIFY_PROMPT = (
 )
 
 _CUBE_IDS = frozenset({"red", "green", "blue", "yellow"})
-_ZONE_IDS = frozenset({"left", "center", "right"})
+_ZONE_IDS = frozenset(
+    {
+        "left",
+        "center",
+        "right",
+        "left_front",
+        "center_front",
+        "right_front",
+        "left_middle",
+        "center_middle",
+        "right_middle",
+        "left_back",
+        "center_back",
+        "right_back",
+    }
+)
 
 _NEGATION_RE = re.compile(
     r"(?:"
@@ -217,7 +233,7 @@ def _parse_decompose_json(raw: dict[str, Any]) -> dict[str, Any]:
                 raise ValueError(f"subtasks[{idx}] kind='box' requires destination='box' and support_id=null")
         elif kind == "zone":
             if dest not in _ZONE_IDS or sup is not None:
-                raise ValueError(f"subtasks[{idx}] kind='zone' requires destination in left/center/right and support_id=null")
+                raise ValueError(f"subtasks[{idx}] kind='zone' requires destination in supported table zones and support_id=null")
         elif kind == "stack":
             if sup is None or sup == obj or dest is not None:
                 raise ValueError(f"subtasks[{idx}] kind='stack' requires distinct support_id and destination=null")
@@ -397,7 +413,7 @@ def _verify_open_tool_finish(
             },
         )
 
-    if expected_obj is not None and expected_dest in {"left", "center", "right"} and "verify_zone" in allowed_map:
+    if expected_obj is not None and expected_dest in _ZONE_IDS and "verify_zone" in allowed_map:
         ver_res = plugin.invoke_tool("verify_zone", {"object_id": expected_obj, "zone_id": expected_dest})
         out = ver_res.output if isinstance(ver_res.output, dict) else {}
         placed_ok = bool(ver_res.success and out.get("placement_verified") is True)
@@ -677,6 +693,7 @@ class OpenToolVLMClient:
         total_latency_ms = 0.0
         merged_usage: dict[str, Any] | None = None
         last_exc: Exception | None = None
+        raw_responses: list[str] = []
         start_mono = time.monotonic()
 
         for attempt in range(allowed_attempts):
@@ -766,6 +783,8 @@ class OpenToolVLMClient:
                     )
                 if not isinstance(content, str) or not content.strip():
                     raise ValueError(f"{role} VLM response content is empty")
+                entry["raw_output"] = content
+                raw_responses.append(content)
                 parsed_obj = _extract_json_object(content)
                 validated = validator(parsed_obj)
             except (ValueError, json.JSONDecodeError) as exc:
@@ -784,6 +803,8 @@ class OpenToolVLMClient:
                 "latency_ms": round(total_latency_ms, 2),
                 "usage": merged_usage,
                 "frame_attached": frame_data_url is not None,
+                "raw_output": content,
+                "raw_responses": raw_responses,
             }
             return validated, meta
 
@@ -1021,10 +1042,27 @@ def run_open_tool_loop(
         attach_frame: bool = False,
         max_tokens: int = 450,
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str | None, str]:
-        _phase(f"role_{role_name}", actions_executed, f"Вызов роли VLM ({role_name})")
         frame_url = _fetch_frame_url() if attach_frame else None
+        frame_cam = client.config.frame_mode if frame_url is not None else None
         remaining_s = limits.timeout_s - (time.monotonic() - start_mono)
         model_for_role = client.model_for(role_name) if hasattr(client, "model_for") else client.config.model
+        role_input_full = {
+            "system_prompt": system_prompt,
+            "payload": payload,
+            "frame_attached": frame_url is not None,
+            "frame_camera": frame_cam,
+        }
+        _phase(
+            f"role_{role_name}",
+            actions_executed,
+            f"Вызов роли VLM ({role_name})",
+            role=role_name,
+            model=model_for_role,
+            subtask_id=subtask_id,
+            role_input=role_input_full,
+            input_summary=input_summary,
+        )
+        hist_before = len(client.call_history) if hasattr(client, "call_history") else 0
         try:
             out_obj, meta = client.decide_role(
                 role=role_name,
@@ -1053,7 +1091,11 @@ def run_open_tool_loop(
                     "error_detail": detail,
                     "attempts_made": 1,
                     "format_repairs": 0,
+                    "frame_attached": frame_url is not None,
+                    "frame_camera": frame_cam,
                     "input_summary": input_summary,
+                    "role_input": role_input_full,
+                    "raw_output": None,
                     "output": None,
                 }
             )
@@ -1061,6 +1103,8 @@ def run_open_tool_loop(
         except Exception as exc:  # noqa: BLE001
             detail = str(exc).strip()[:180]
             err_reason = "invalid_goal_parse" if role_name == "decompose" else "invalid_role_output"
+            new_hist = client.call_history[hist_before:] if hasattr(client, "call_history") else []
+            last_raw = next((h.get("raw_output") for h in reversed(new_hist) if isinstance(h, dict) and h.get("raw_output")), None)
             _emit(
                 {
                     "run_id": run_id,
@@ -1073,9 +1117,13 @@ def run_open_tool_loop(
                     "model": model_for_role,
                     "error_code": err_reason,
                     "error_detail": detail,
-                    "attempts_made": 1,
-                    "format_repairs": 0,
+                    "attempts_made": max(1, len(new_hist)),
+                    "format_repairs": max(0, len(new_hist) - 1),
+                    "frame_attached": frame_url is not None,
+                    "frame_camera": frame_cam,
                     "input_summary": input_summary,
+                    "role_input": role_input_full,
+                    "raw_output": last_raw,
                     "output": None,
                 }
             )
@@ -1093,9 +1141,11 @@ def run_open_tool_loop(
                 "attempts_made": meta["attempts_made"],
                 "format_repairs": meta["format_repairs"],
                 "frame_attached": meta["frame_attached"],
-                "frame_camera": client.config.frame_mode if meta["frame_attached"] else None,
+                "frame_camera": frame_cam,
                 "usage": meta["usage"],
                 "input_summary": input_summary,
+                "role_input": role_input_full,
+                "raw_output": meta.get("raw_output"),
                 "output": out_obj,
             }
         )
@@ -1221,6 +1271,7 @@ def run_open_tool_loop(
             "run_id": run_id,
             "event_type": "plan_created",
             "step": 0,
+            "obs_seq": obs_seq,
             "plan": _build_plan_payload("active", f"{len(subtasks)} подзадач(и) от Role 1 (decompose)"),
         }
     )
@@ -1244,6 +1295,7 @@ def run_open_tool_loop(
                 "run_id": run_id,
                 "event_type": "plan_updated",
                 "step": actions_executed,
+                "obs_seq": obs_seq,
                 "plan": _build_plan_payload("active", f"Выполнение {st_id}: {st_goal[0]} → {st_goal[1]}"),
             }
         )
@@ -1251,6 +1303,8 @@ def run_open_tool_loop(
         tool_queue: list[dict[str, Any]] = []
         replan_reason: str | None = None
         last_plan_meta: dict[str, Any] = {"latency_ms": 0.0}
+        last_non_home_err: str | None = None
+        consecutive_same_errors: int = 0
 
         while True:
             if limits.timeout_s - (time.monotonic() - start_mono) <= 0:
@@ -1455,11 +1509,16 @@ def run_open_tool_loop(
             if effective_step_status == "failed":
                 tool_queue.clear()
                 err_code = (err_dict or {}).get("code") or sanitize_code(sv_obj.get("reason_code"), "step_failed")
+                consecutive_same_errors = (
+                    consecutive_same_errors + 1 if err_code == last_non_home_err else 1
+                )
+                last_non_home_err = err_code
                 retryable = bool((err_dict or {}).get("retryable", False))
                 rec_payload = {
                     "active_subtask": active_st,
                     "obs_seq": obs_seq,
                     "error_code": err_code,
+                    "consecutive_same_errors": consecutive_same_errors,
                     "retryable": retryable,
                     "failed_call": {"tool": tool_name, "arguments": tool_args},
                     "step_assessment": sv_obj,
@@ -1471,6 +1530,7 @@ def run_open_tool_loop(
                     "step": step_num,
                     "failed_tool": tool_name,
                     "error_code": err_code,
+                    "consecutive_same_errors": consecutive_same_errors,
                     "retryable": retryable,
                     "remaining_actions": rec_payload["remaining_actions"],
                     "remaining_pick_attempts": rec_payload["remaining_pick_attempts"],
@@ -1493,9 +1553,14 @@ def run_open_tool_loop(
                     return "stop", sanitize_code(rec_obj["reason_code"], "recovery_stopped"), f"Role 4 (recovery) остановила выполнение ({rec_obj['reason_code']}).", None
                 if rec_obj["action"] == "escalate":
                     return "escalate", sanitize_code(rec_obj["reason_code"], "subtask_escalated"), f"Role 4 эскалировала подзадачу {st_id}.", None
+                if err_code in {"TARGET_UNREACHABLE", "LOCALIZATION_FAILED"} and consecutive_same_errors >= 3:
+                    return "stop", sanitize_code(err_code, "repeated_unreachable"), f"Повторяющийся необратимый сбой {err_code} ({consecutive_same_errors} раза подряд).", None
                 hint = f" hint={rec_obj['suggested_tool_hint']}" if rec_obj.get("suggested_tool_hint") else ""
                 replan_reason = f"{err_code}: {rec_obj['reason_code']}{hint}"
                 continue
+            elif tool_name != "home":
+                last_non_home_err = None
+                consecutive_same_errors = 0
 
             # Role 6 (subtask_verify): Verify subtask completion after placement or queue end.
             if not tool_queue or tool_name in _PLACEMENT_TOOLS:
@@ -1580,6 +1645,7 @@ def run_open_tool_loop(
                         "run_id": run_id,
                         "event_type": "plan_updated",
                         "step": actions_executed,
+                        "obs_seq": obs_seq,
                         "plan": _build_plan_payload("aborted", st_msg or f"Остановлено ({st_reason})"),
                     }
                 )
@@ -1605,6 +1671,7 @@ def run_open_tool_loop(
                         "run_id": run_id,
                         "event_type": "plan_updated",
                         "step": actions_executed,
+                        "obs_seq": obs_seq,
                         "plan": _build_plan_payload("active", f"{subtasks[idx_cur]['subtask_id']} подтверждена; переход к следующей подзадаче"),
                     }
                 )
@@ -1683,6 +1750,7 @@ def run_open_tool_loop(
                     "run_id": run_id,
                     "event_type": "plan_updated",
                     "step": actions_executed,
+                    "obs_seq": obs_seq,
                     "plan": _build_plan_payload("completed", "Все подзадачи независимо подтверждены"),
                 }
             )
@@ -1700,6 +1768,7 @@ def run_open_tool_loop(
                     "run_id": run_id,
                     "event_type": "plan_updated",
                     "step": actions_executed,
+                    "obs_seq": obs_seq,
                     "plan": _build_plan_payload("aborted", "Независимая проверка не подтвердила завершение"),
                 }
             )
@@ -1729,6 +1798,7 @@ def run_open_tool_loop(
                     "run_id": run_id,
                     "event_type": "plan_updated",
                     "step": actions_executed,
+                    "obs_seq": obs_seq,
                     "plan": _build_plan_payload("replanned", f"Внешнее перепланирование #{task_replans_used}: {pending_ids}"),
                 }
             )
@@ -1739,6 +1809,7 @@ def run_open_tool_loop(
                 "run_id": run_id,
                 "event_type": "plan_updated",
                 "step": actions_executed,
+                "obs_seq": obs_seq,
                 "plan": _build_plan_payload("aborted", mv_obj.get("summary") or mv_obj["reason_code"]),
             }
         )

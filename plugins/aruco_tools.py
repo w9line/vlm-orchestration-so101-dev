@@ -234,12 +234,28 @@ class ArucoToolsPluginAdapter:
             specs.append(
                 ToolSpec(
                     name="verify_zone",
-                    description="[verification] Independently verify a cube is stably resting in left/center/right table zone using two fresh RGB captures.",
+                    description="[verification] Independently verify a cube is stably resting in a named table zone/sector using two fresh RGB captures.",
                     input_schema={
                         "type": "object",
                         "properties": {
                             "object_id": {"type": "string", "enum": ["red", "green", "blue", "yellow"]},
-                            "zone_id": {"type": "string", "enum": ["left", "center", "right"]},
+                            "zone_id": {
+                                "type": "string",
+                                "enum": [
+                                    "left",
+                                    "center",
+                                    "right",
+                                    "left_front",
+                                    "center_front",
+                                    "right_front",
+                                    "left_middle",
+                                    "center_middle",
+                                    "right_middle",
+                                    "left_back",
+                                    "center_back",
+                                    "right_back",
+                                ],
+                            },
                         },
                         "required": ["object_id", "zone_id"],
                         "additionalProperties": False,
@@ -323,7 +339,21 @@ class ArucoToolsPluginAdapter:
         if name == "verify_zone":
             obj_id = args.get("object_id")
             zone_id = args.get("zone_id")
-            if obj_id not in {"red", "green", "blue", "yellow"} or zone_id not in {"left", "center", "right"}:
+            valid_zones = {
+                "left",
+                "center",
+                "right",
+                "left_front",
+                "center_front",
+                "right_front",
+                "left_middle",
+                "center_middle",
+                "right_middle",
+                "left_back",
+                "center_back",
+                "right_back",
+            }
+            if obj_id not in {"red", "green", "blue", "yellow"} or zone_id not in valid_zones:
                 return ToolResult(
                     action_id="verify-zone-invalid",
                     tool="verify_zone",

@@ -833,19 +833,10 @@
 
       <div class="card">
         <div class="card-header">
-          <h2 class="card-title">Вход и вывод оркестратора (I/O)</h2>
+          <h2 class="card-title">Вход и вывод всех 6 моделей VLM (в реальном времени)</h2>
           <span class="mono muted" id="ioRunTag" style="font-size:12px;">ожидание</span>
         </div>
-        <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
-          <div>
-            <div class="muted" style="font-size:11px; text-transform:uppercase; margin-bottom:4px;">Вход (Input)</div>
-            <pre id="orchInputBox" style="margin:0; padding:8px; background:#0d121b; border:1px solid var(--border); border-radius:8px; font-family:var(--mono); font-size:11px; max-height:190px; overflow:auto; white-space:pre-wrap; color:#cbd5e1;">—</pre>
-          </div>
-          <div>
-            <div class="muted" style="font-size:11px; text-transform:uppercase; margin-bottom:4px;">Вывод (Output)</div>
-            <pre id="orchOutputBox" style="margin:0; padding:8px; background:#0d121b; border:1px solid var(--border); border-radius:8px; font-family:var(--mono); font-size:11px; max-height:190px; overflow:auto; white-space:pre-wrap; color:#a7f3d0;">—</pre>
-          </div>
-        </div>
+        <div id="rolesIoGrid" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(320px, 1fr)); gap:10px;"></div>
       </div>
 
       <div class="card">
@@ -874,6 +865,109 @@
       let liveCostRub = 0.0;
       let liveCostUnknown = false;
       let liveRepairCount = 0;
+
+      const SIX_ROLES_META = [
+        { key: "decompose", num: 1, title: "1. decompose · Разбор команды" },
+        { key: "tool_plan", num: 2, title: "2. tool_plan · План шагов" },
+        { key: "step_verify", num: 3, title: "3. step_verify · Проверка шага" },
+        { key: "recovery", num: 4, title: "4. recovery · Анализ сбоя" },
+        { key: "subtask_verify", num: 5, title: "5. subtask_verify · Проверка подзадачи" },
+        { key: "mission_verify", num: 6, title: "6. mission_verify · Финал миссии" },
+      ];
+      let roleStates = {};
+
+      function resetRoleCards() {
+        roleStates = {};
+        SIX_ROLES_META.forEach((r) => {
+          roleStates[r.key] = { status: "idle", calls: [], activeInput: null, activeModel: null, selectedIdx: -1 };
+        });
+        renderRoleCards();
+      }
+
+      function renderRoleCards() {
+        const grid = $("rolesIoGrid");
+        if (!grid) return;
+        grid.innerHTML = SIX_ROLES_META.map((meta) => {
+          const st = roleStates[meta.key] || { status: "idle", calls: [], activeInput: null, selectedIdx: -1 };
+          const calls = st.calls || [];
+          const idx = st.selectedIdx >= 0 && st.selectedIdx < calls.length ? st.selectedIdx : calls.length - 1;
+          const activeCall = idx >= 0 ? calls[idx] : null;
+
+          let pillCls = "pill";
+          let pillText = "ожидание";
+          if (st.status === "running") {
+            pillCls = "pill accent";
+            pillText = "думает сейчас…";
+          } else if (activeCall) {
+            if (activeCall.status === "failed") {
+              pillCls = "pill err";
+              pillText = `ошибка · ${activeCall.latency_ms ?? 0} ms`;
+            } else {
+              pillCls = "pill ok";
+              const cTxt = typeof activeCall.cost === "number" ? ` · ${activeCall.cost.toFixed(4)} ₽` : "";
+              pillText = `ok · ${activeCall.latency_ms ?? 0} ms${cTxt}`;
+            }
+          }
+
+          const modelTxt = (st.status === "running" ? st.activeModel : null) || activeCall?.model || $("roleModel" + meta.key.replace(/(^|_)([a-z])/g, (_, __, c) => c.toUpperCase()))?.value.trim() || $("vlmModelInput")?.value.trim() || "—";
+          const inData = st.status === "running" ? st.activeInput : (activeCall?.role_input || activeCall?.input_summary || null);
+          const frameTag = inData && inData.frame_attached ? `📷 ${inData.frame_camera || "front"}` : "без кадра";
+
+          const inText = inData ? JSON.stringify(inData, null, 2) : "Ещё не вызывалась в этом прогоне.";
+          const outObj = activeCall ? (activeCall.output ?? { status: activeCall.status, reason: activeCall.reason, error_detail: activeCall.error_detail }) : null;
+          const rawTxt = activeCall?.raw_output;
+          const outText = st.status === "running"
+            ? "⏳ Ожидание ответа от модели…"
+            : activeCall
+            ? (rawTxt
+                ? `// Распарсенный JSON:\n${JSON.stringify(outObj, null, 2)}\n\n// Сырой ответ (raw):\n${rawTxt}`
+                : JSON.stringify(outObj, null, 2))
+            : "—";
+
+          const navHtml = calls.length > 1
+            ? `<select data-role-nav="${esc(meta.key)}" style="width:auto; padding:2px 6px; font-size:11px; background:#090d14; color:var(--text); border:1px solid var(--border); border-radius:6px;">
+                ${calls.map((c, ci) => `<option value="${ci}" ${ci === idx ? "selected" : ""}>вызов #${ci + 1} (шаг ${c.step ?? 0})</option>`).join("")}
+               </select>`
+            : (calls.length === 1 ? `<span class="mono muted" style="font-size:10px;">вызов #1 (шаг ${calls[0].step ?? 0})</span>` : "");
+
+          const borderStyle = st.status === "running"
+            ? "border-color: var(--accent); box-shadow: 0 0 0 1px rgba(99,102,241,0.35);"
+            : activeCall?.status === "failed"
+            ? "border-color: rgba(239,68,68,0.5);"
+            : activeCall
+            ? "border-color: rgba(34,197,94,0.35);"
+            : "";
+
+          return `<div style="background:#0b1019; border:1px solid var(--border); border-radius:10px; padding:10px; display:flex; flex-direction:column; gap:6px; ${borderStyle}">
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:6px; flex-wrap:wrap;">
+              <span style="font-size:12px; font-weight:600; color:var(--text);">${esc(meta.title)}</span>
+              <span class="${pillCls}" style="font-size:11px; padding:2px 7px;">${esc(pillText)}</span>
+            </div>
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:6px; flex-wrap:wrap; font-size:11px; color:var(--muted);">
+              <span class="mono" style="word-break:break-all;">${esc(modelTxt)} · ${esc(frameTag)}</span>
+              ${navHtml}
+            </div>
+            <div>
+              <div class="muted" style="font-size:10px; text-transform:uppercase; margin-bottom:2px;">Вход модели (System Prompt + Payload)</div>
+              <pre style="margin:0; padding:6px; background:#06090f; border:1px solid var(--border); border-radius:6px; font-family:var(--mono); font-size:10px; max-height:145px; overflow:auto; white-space:pre-wrap; color:#cbd5e1;">${esc(inText)}</pre>
+            </div>
+            <div>
+              <div class="muted" style="font-size:10px; text-transform:uppercase; margin-bottom:2px;">Вывод модели (JSON + Raw)</div>
+              <pre style="margin:0; padding:6px; background:#06090f; border:1px solid var(--border); border-radius:6px; font-family:var(--mono); font-size:10px; max-height:145px; overflow:auto; white-space:pre-wrap; color:#a7f3d0;">${esc(outText)}</pre>
+            </div>
+          </div>`;
+        }).join("");
+
+        grid.querySelectorAll("select[data-role-nav]").forEach((sel) => {
+          sel.addEventListener("change", (e) => {
+            const rk = e.target.getAttribute("data-role-nav");
+            if (rk && roleStates[rk]) {
+              roleStates[rk].selectedIdx = Number(e.target.value);
+              renderRoleCards();
+            }
+          });
+        });
+      }
 
       // Smooth double-buffered loader for live front & wrist cameras
       const camLoaders = {
@@ -1233,13 +1327,16 @@
               .join("; ");
             diagHtml = `<div class="ev-diag"><strong>Диагностика формата:</strong> ${esc(bad)}</div>`;
           }
-          const inJson = ev.input_summary ? JSON.stringify(ev.input_summary, null, 2) : null;
-          const outJson = ev.output !== undefined ? JSON.stringify(ev.output, null, 2) : null;
-          if (inJson || outJson) {
+          const fullIn = ev.role_input || ev.input_summary || null;
+          const inJson = fullIn ? JSON.stringify(fullIn, null, 2) : null;
+          const outObjJson = ev.output !== undefined ? JSON.stringify(ev.output, null, 2) : null;
+          const rawOut = ev.raw_output || null;
+          if (inJson || outObjJson || rawOut) {
             diagHtml += `<details style="margin-top:6px; font-size:11px;">
-              <summary style="cursor:pointer; color:var(--accent);">Показать Вход / Вывод VLM (JSON)</summary>
-              ${inJson ? `<div class="muted" style="margin-top:4px;">ВХОД:</div><pre style="margin:2px 0 6px; padding:6px; background:#090d14; border:1px solid var(--border); border-radius:6px; overflow:auto; max-height:140px; white-space:pre-wrap; color:#cbd5e1;">${esc(inJson)}</pre>` : ""}
-              ${outJson ? `<div class="muted">ВЫВОД:</div><pre style="margin:2px 0 0; padding:6px; background:#090d14; border:1px solid var(--border); border-radius:6px; overflow:auto; max-height:140px; white-space:pre-wrap; color:#a7f3d0;">${esc(outJson)}</pre>` : ""}
+              <summary style="cursor:pointer; color:var(--accent);">Показать полный Вход / Вывод VLM (JSON + Raw)</summary>
+              ${inJson ? `<div class="muted" style="margin-top:4px;">ПОЛНЫЙ ВХОД (Prompt + Payload):</div><pre style="margin:2px 0 6px; padding:6px; background:#090d14; border:1px solid var(--border); border-radius:6px; overflow:auto; max-height:180px; white-space:pre-wrap; color:#cbd5e1;">${esc(inJson)}</pre>` : ""}
+              ${outObjJson ? `<div class="muted">ВЫВОД (JSON):</div><pre style="margin:2px 0 6px; padding:6px; background:#090d14; border:1px solid var(--border); border-radius:6px; overflow:auto; max-height:160px; white-space:pre-wrap; color:#a7f3d0;">${esc(outObjJson)}</pre>` : ""}
+              ${rawOut ? `<div class="muted">СЫРОЙ ОТВЕТ (Raw):</div><pre style="margin:2px 0 0; padding:6px; background:#090d14; border:1px solid var(--border); border-radius:6px; overflow:auto; max-height:140px; white-space:pre-wrap; color:#fde68a;">${esc(rawOut)}</pre>` : ""}
             </details>`;
           }
         } else if (et === "tool_catalog") {
@@ -1269,9 +1366,25 @@
             diagHtml = `<div class="ev-diag">${esc(v.detail)}</div>`;
           }
         } else if (et === "plan_created" || et === "plan_updated") {
-          cls = et === "plan_updated" ? "warn" : "info";
-          title = et === "plan_created" ? `Создан план v${ev.plan?.version}` : `Перепланирование v${ev.plan?.version}`;
-          details = `obs_seq=${ev.obs_seq} · note=${esc(ev.plan?.note || "initial")}`;
+          const pStatus = ev.plan?.status || "active";
+          if (et === "plan_created") {
+            cls = "info";
+            title = `Создан план v${ev.plan?.version ?? 1}`;
+          } else if (pStatus === "replanned") {
+            cls = "warn";
+            title = `Перепланирование v${ev.plan?.version ?? 1}`;
+          } else if (pStatus === "completed") {
+            cls = "ok";
+            title = `План завершён (v${ev.plan?.version ?? 1})`;
+          } else if (pStatus === "aborted") {
+            cls = "failed";
+            title = `План остановлен (v${ev.plan?.version ?? 1})`;
+          } else {
+            cls = "info";
+            title = `Ход плана v${ev.plan?.version ?? 1}`;
+          }
+          const obsLabel = ev.obs_seq !== undefined && ev.obs_seq !== null ? `obs_seq=${ev.obs_seq} · ` : "";
+          details = `${obsLabel}${esc(ev.plan?.note || "initial")}`;
         } else if (et === "step") {
           const toolName = ev.tool_call ? `${ev.tool_call.tool}(${JSON.stringify(ev.tool_call.arguments || {})})` : (ev.rejected_tool || "step");
           const ok = ev.status === "completed";
@@ -1333,6 +1446,14 @@
         if (et === "phase") {
           const isWarn = ev.phase === "analyzing" || ev.phase === "role_recovery";
           updatePipelineStage(ev.phase, ev.detail || ev.phase, isWarn);
+          if (ev.role && roleStates[ev.role]) {
+            roleStates[ev.role].status = "running";
+            roleStates[ev.role].activeModel = ev.model || null;
+            roleStates[ev.role].activeInput = ev.role_input || ev.input_summary || null;
+            roleStates[ev.role].selectedIdx = -1;
+            $("ioRunTag").textContent = `сейчас: ${ev.role} · step=${ev.step ?? 0}`;
+            renderRoleCards();
+          }
           return;
         }
 
@@ -1346,37 +1467,32 @@
           }
           updateVlmMeters();
           updatePipelineStage(`role_${ev.role}`, `Роль ${ev.role} (${ev.latency_ms ?? 0} ms)`, ev.status === "failed");
-          if (ev.input_summary) {
-            $("orchInputBox").textContent = JSON.stringify(ev.input_summary, null, 2);
+          if (ev.role && roleStates[ev.role]) {
+            roleStates[ev.role].status = ev.status === "failed" ? "failed" : "ok";
+            roleStates[ev.role].activeInput = null;
+            roleStates[ev.role].calls.push({
+              step: ev.step ?? 0,
+              status: ev.status || "ok",
+              reason: ev.reason,
+              error_detail: ev.error_detail,
+              model: ev.model,
+              latency_ms: ev.latency_ms,
+              cost: ev.usage && typeof ev.usage.cost === "number" ? ev.usage.cost : null,
+              role_input: ev.role_input || null,
+              input_summary: ev.input_summary || null,
+              output: ev.output,
+              raw_output: ev.raw_output || null,
+            });
+            roleStates[ev.role].selectedIdx = roleStates[ev.role].calls.length - 1;
+            renderRoleCards();
           }
-          $("orchOutputBox").textContent = JSON.stringify(
-            ev.output ?? { status: ev.status, reason: ev.reason, error_detail: ev.error_detail },
-            null,
-            2
-          );
-          $("ioRunTag").textContent = `role=${ev.role} · step=${ev.step ?? 0}`;
+          $("ioRunTag").textContent = `последняя роль: ${ev.role} · step=${ev.step ?? 0}`;
         }
 
         appendTimelineEvent(ev);
 
         if (et === "goal_resolved") {
-          $("orchInputBox").textContent = JSON.stringify(
-            {
-              instruction: ev.instruction,
-              backend: ev.backend,
-              planner_mode: ev.planner_mode,
-              seed: ev.seed,
-              goal: ev.goal,
-            },
-            null,
-            2
-          );
-          $("orchOutputBox").textContent = JSON.stringify(
-            { reason: ev.reason, explanation: ev.explanation },
-            null,
-            2
-          );
-          $("ioRunTag").textContent = `init · ${ev.backend || "aruco"}`;
+          $("ioRunTag").textContent = `init · ${ev.backend || "aruco"} · ожидание ролей`;
           const okStart = Boolean(ev.goal) || ev.reason === "role_decompose_pending" || ev.reason === "open_tool_mode";
           const label = ev.goal
             ? `Цель привязана: ${ev.goal.target_object}`
@@ -1569,6 +1685,7 @@
 
       $("seedInput").addEventListener("change", loadPreview);
       syncBackendUi(false);
+      resetRoleCards();
 
       $("runForm").addEventListener("submit", async (e) => {
         e.preventDefault();
@@ -1623,6 +1740,8 @@
 
         setServerBusy(true);
         resetPipeline("Запуск реального MuJoCo и подключение к VLM API…");
+        resetRoleCards();
+        $("ioRunTag").textContent = "старт…";
         $("statusHint").textContent = "Выполняется живой эпизод…";
         $("reportCard").style.display = "none";
         $("timeline").innerHTML = '<div class="muted" style="font-size:12px;">Ожидание первого наблюдения…</div>';
