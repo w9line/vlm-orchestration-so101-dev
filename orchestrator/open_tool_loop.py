@@ -989,6 +989,7 @@ def run_open_tool_loop(
                     "frame_attached": False,
                     "frame_camera": None,
                     "usage": g_meta["usage"],
+                    "input_summary": {"instruction": instruction, "regex_goals": []},
                     "output": g_obj,
                 }
             )
@@ -1164,6 +1165,14 @@ def run_open_tool_loop(
                 "frame_attached": meta["frame_attached"],
                 "frame_camera": client.config.frame_mode if meta["frame_attached"] else None,
                 "usage": meta["usage"],
+                "input_summary": {
+                    "instruction": instruction,
+                    "parsed_goals": [{"object": o, "destination": d} for o, d in parsed_goals],
+                    "obs_seq": obs_seq,
+                    "budgets": payload["budgets"],
+                    "allowed_tools_count": len(allowed_map),
+                    "recent_steps_count": len(payload["recent_steps"]),
+                },
                 "output": {"type": kind, **decision},
             }
         )

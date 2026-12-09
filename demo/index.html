@@ -803,6 +803,23 @@
 
       <div class="card">
         <div class="card-header">
+          <h2 class="card-title">Вход и вывод оркестратора (I/O)</h2>
+          <span class="mono muted" id="ioRunTag" style="font-size:12px;">ожидание</span>
+        </div>
+        <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
+          <div>
+            <div class="muted" style="font-size:11px; text-transform:uppercase; margin-bottom:4px;">Вход (Input)</div>
+            <pre id="orchInputBox" style="margin:0; padding:8px; background:#0d121b; border:1px solid var(--border); border-radius:8px; font-family:var(--mono); font-size:11px; max-height:190px; overflow:auto; white-space:pre-wrap; color:#cbd5e1;">—</pre>
+          </div>
+          <div>
+            <div class="muted" style="font-size:11px; text-transform:uppercase; margin-bottom:4px;">Вывод (Output)</div>
+            <pre id="orchOutputBox" style="margin:0; padding:8px; background:#0d121b; border:1px solid var(--border); border-radius:8px; font-family:var(--mono); font-size:11px; max-height:190px; overflow:auto; white-space:pre-wrap; color:#a7f3d0;">—</pre>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
           <h2 class="card-title">Живой журнал ролей и шагов (без записей)</h2>
           <span class="mono muted" id="timelineCount" style="font-size:12px;">0 событий</span>
         </div>
@@ -1156,6 +1173,15 @@
               .join("; ");
             diagHtml = `<div class="ev-diag"><strong>Диагностика формата:</strong> ${esc(bad)}</div>`;
           }
+          const inJson = ev.input_summary ? JSON.stringify(ev.input_summary, null, 2) : null;
+          const outJson = ev.output !== undefined ? JSON.stringify(ev.output, null, 2) : null;
+          if (inJson || outJson) {
+            diagHtml += `<details style="margin-top:6px; font-size:11px;">
+              <summary style="cursor:pointer; color:var(--accent);">Показать Вход / Вывод VLM (JSON)</summary>
+              ${inJson ? `<div class="muted" style="margin-top:4px;">ВХОД:</div><pre style="margin:2px 0 6px; padding:6px; background:#090d14; border:1px solid var(--border); border-radius:6px; overflow:auto; max-height:140px; white-space:pre-wrap; color:#cbd5e1;">${esc(inJson)}</pre>` : ""}
+              ${outJson ? `<div class="muted">ВЫВОД:</div><pre style="margin:2px 0 0; padding:6px; background:#090d14; border:1px solid var(--border); border-radius:6px; overflow:auto; max-height:140px; white-space:pre-wrap; color:#a7f3d0;">${esc(outJson)}</pre>` : ""}
+            </details>`;
+          }
         } else if (et === "tool_catalog") {
           if (Array.isArray(ev.tools)) {
             title = `Каталог инструментов (${ev.tools.length})`;
@@ -1260,11 +1286,37 @@
           }
           updateVlmMeters();
           updatePipelineStage(`role_${ev.role}`, `Роль ${ev.role} (${ev.latency_ms ?? 0} ms)`, ev.status === "failed");
+          if (ev.input_summary) {
+            $("orchInputBox").textContent = JSON.stringify(ev.input_summary, null, 2);
+          }
+          $("orchOutputBox").textContent = JSON.stringify(
+            ev.output ?? { status: ev.status, reason: ev.reason, error_detail: ev.error_detail },
+            null,
+            2
+          );
+          $("ioRunTag").textContent = `role=${ev.role} · step=${ev.step ?? 0}`;
         }
 
         appendTimelineEvent(ev);
 
         if (et === "goal_resolved") {
+          $("orchInputBox").textContent = JSON.stringify(
+            {
+              instruction: ev.instruction,
+              backend: ev.backend,
+              planner_mode: ev.planner_mode,
+              seed: ev.seed,
+              goal: ev.goal,
+            },
+            null,
+            2
+          );
+          $("orchOutputBox").textContent = JSON.stringify(
+            { reason: ev.reason, explanation: ev.explanation },
+            null,
+            2
+          );
+          $("ioRunTag").textContent = `init · ${ev.backend || "aruco"}`;
           const okStart = Boolean(ev.goal) || ev.reason === "role_decompose_pending" || ev.reason === "open_tool_mode";
           const label = ev.goal
             ? `Цель привязана: ${ev.goal.target_object}`
@@ -1283,6 +1335,18 @@
         } else if (et === "plan_created" || et === "plan_updated") {
           updatePipelineStage(et, `План v${ev.plan?.version} (${ev.plan?.note || "готов"})`, et === "plan_updated");
         } else if (et === "final") {
+          $("orchOutputBox").textContent = JSON.stringify(
+            {
+              success: ev.success,
+              reason: ev.reason,
+              steps_executed: ev.steps_executed,
+              pick_attempts: ev.pick_attempts,
+              verify: ev.verify,
+            },
+            null,
+            2
+          );
+          $("ioRunTag").textContent = `final · ${ev.reason}`;
           if (ev.vlm_stats) {
             liveHttpCount = Number(ev.vlm_stats.http_requests || 0);
             liveRepairCount = Number(ev.vlm_stats.format_repairs || 0);
