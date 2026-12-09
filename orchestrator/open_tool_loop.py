@@ -72,9 +72,9 @@ _NEGATION_RE = re.compile(
 
 
 _ZONE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("left", re.compile(r"\b(?:left|place_left|лев[а-я]*)\b", flags=re.IGNORECASE)),
-    ("center", re.compile(r"\b(?:center|centre|place_center|центр[а-я]*|посередин[а-я]*)\b", flags=re.IGNORECASE)),
-    ("right", re.compile(r"\b(?:right|place_right|прав[а-я]*)\b", flags=re.IGNORECASE)),
+    ("left", re.compile(r"\b(?:left|place_left|(?:в|на|с)?лев[а-я]*)\b", flags=re.IGNORECASE)),
+    ("center", re.compile(r"\b(?:center|centre|place_center|центр[а-я]*|посередин[а-я]*|середин[а-я]*)\b", flags=re.IGNORECASE)),
+    ("right", re.compile(r"\b(?:right|place_right|(?:в|на|с)?прав[а-я]*)\b", flags=re.IGNORECASE)),
 )
 _COLOR_TOKEN_RE = re.compile(
     r"\b(?:(?P<red>red|красн[а-я]*)|(?P<green>green|зел[её]н[а-я]*)|(?P<blue>blue|син[а-я]*|голуб[а-я]*)|(?P<yellow>yellow|ж[её]лт[а-я]*))\b",

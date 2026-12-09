@@ -494,6 +494,9 @@ def test_open_tool_loop_blocks_negated_instructions_with_zero_motions() -> None:
 
 def test_open_tool_loop_verifies_zone_and_rejects_wrong_zone() -> None:
     assert extract_aruco_goal("Положи красный кубик в левую зону (place_left)") == ("red", "left")
+    assert extract_aruco_goal("перениси желтый куб вправо") == ("yellow", "right")
+    assert extract_aruco_goal("перенеси синий куб налево") == ("blue", "left")
+    assert extract_aruco_goal("поставь зеленый кубик по центру") == ("green", "center")
     assert extract_aruco_goal("Put yellow cube in right zone") == ("yellow", "right")
     assert extract_aruco_goal("Не клади красный кубик в левую зону") == (None, None)
 
