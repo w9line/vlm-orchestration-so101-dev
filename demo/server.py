@@ -476,7 +476,7 @@ class DemoSessionManager:
         if not isinstance(max_pick_attempts, int) or isinstance(max_pick_attempts, bool) or max_pick_attempts < 1 or max_pick_attempts > 10:
             raise ValueError("max_pick_attempts must be an integer in [1, 10]")
         max_actions = payload.get("max_actions", max(14, max_pick_attempts + 4))
-        default_timeout = 240.0 if playback_speed > 0 else 120.0
+        default_timeout = 420.0 if playback_speed > 0 else 180.0
         timeout_s = payload.get("timeout_s", default_timeout)
         if not isinstance(max_actions, int) or isinstance(max_actions, bool) or max_actions < 1 or max_actions > 40:
             raise ValueError("max_actions must be an integer in [1, 40]")

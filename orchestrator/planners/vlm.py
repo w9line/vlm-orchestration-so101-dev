@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import os
 import re
@@ -105,9 +106,32 @@ def describe_transport_error(exc: Exception) -> str:
 
 def _default_http_post(url: str, payload: dict[str, Any], headers: dict[str, str], timeout_s: float) -> dict[str, Any]:
     body = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    deadline = time.monotonic() + max(0.5, float(timeout_s))
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        rem = deadline - time.monotonic()
+        if rem <= 0.5:
+            if last_exc is not None:
+                raise last_exc
+            raise TimeoutError("HTTP request deadline exceeded before connect")
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=min(float(timeout_s), rem)) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            if exc.code not in {429, 500, 502, 503, 504} or attempt >= 2:
+                raise
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+            last_exc = exc
+            if attempt >= 2:
+                raise
+        backoff = 0.4 * (attempt + 1)
+        if deadline - time.monotonic() <= backoff + 0.5:
+            raise last_exc
+        time.sleep(backoff)
+    assert last_exc is not None
+    raise last_exc
 
 
 def _default_http_get(url: str, headers: dict[str, str], timeout_s: float) -> dict[str, Any]:

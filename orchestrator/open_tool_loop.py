@@ -110,6 +110,7 @@ ARUCO_RECOVERY_PROMPT = (
     "- If `error_code` is `TARGET_UNREACHABLE` or `LOCALIZATION_FAILED` and `consecutive_same_errors >= 2`, return `action=\"stop\"` (target is genuinely unreachable).\n"
     "- For `GRASP_FAILED`, `PLACEMENT_FAILED`, or `OBJECT_NOT_FOUND` while budgets remain, choose `replan_subtask` (with hint e.g. `pick`, `observe`, or `place`).\n"
     "- Never propose `retry_step` for placement when `state_after.held_object_id` is null (`replan_subtask` to `pick` instead).\n"
+    "- Never claim or stop with `task_already_completed` / completion in Role 4; only independent physical verification confirms completion. If placement returned an error even though the cube looks close to target, return `action=\"replan_subtask\"` (with hint `observe` or `pick`).\n"
     "- If remaining pick/action budget is exhausted or failure is fatal, return `action=\"stop\"`."
 )
 
@@ -545,7 +546,7 @@ class OpenToolLimits:
     max_tool_replans_per_subtask: int = 10
     max_task_replans: int = 2
     max_uncertain_rechecks: int = 1
-    timeout_s: float = 240.0
+    timeout_s: float = 420.0
 
 
 def _parse_open_decision(raw: dict[str, Any]) -> dict[str, Any]:
@@ -698,9 +699,9 @@ class OpenToolVLMClient:
 
         for attempt in range(allowed_attempts):
             rem = remaining_timeout_s - (time.monotonic() - start_mono)
-            if rem <= 0:
+            if rem <= 0.5:
                 raise PlannerTransportError("timeout_exceeded", f"episode deadline exceeded before {role} call")
-            req_timeout = max(0.001, min(self.config.timeout_s, rem))
+            req_timeout = max(0.5, min(self.config.timeout_s, rem))
 
             user_obj = dict(payload)
             if repair_err:
@@ -1549,6 +1550,36 @@ def run_open_tool_loop(
                 if rec_err is not None or rec_obj is None:
                     return "stop", rec_err or "invalid_role_output", f"Ошибка Role 4 (recovery): {rec_detail}", None
                 recovery_events_log.append(f"{step_num}:{err_code}->{rec_obj['action']}({rec_obj.get('suggested_tool_hint')})")
+                claims_done = ("already" in rec_obj["reason_code"]) or ("complet" in rec_obj["reason_code"])
+                if tool_name in _PLACEMENT_TOOLS and (rec_obj["action"] == "stop" or claims_done):
+                    _phase("post_verify", step_num, f"Независимая проверка {st_id} перед решением Role 4 (recovery)")
+                    sub_ok_rec, _, sub_info_rec = _verify_open_tool_finish(
+                        instruction=instruction,
+                        plugin=plugin,
+                        allowed_map=all_specs_map,
+                        actions_executed=actions_executed,
+                        fresh_obs=fresh_step_obs,
+                        goal_override=st_goal,
+                    )
+                    if sub_ok_rec:
+                        _emit(
+                            {
+                                "run_id": run_id,
+                                "event_type": "verify_check",
+                                "step": actions_executed,
+                                "subtask_id": st_id,
+                                "obs_seq": obs_seq,
+                                "verify": sub_info_rec,
+                            }
+                        )
+                        tool_queue.clear()
+                        subtask_statuses[st_idx] = "completed"
+                        if active_st not in completed_subtasks:
+                            completed_subtasks.append(active_st)
+                        return "complete", "subtask_verified", "", sub_info_rec
+                    if claims_done:
+                        replan_reason = f"{err_code}: physical_verify_not_satisfied_after_{tool_name}"
+                        continue
                 if rec_obj["action"] == "stop":
                     return "stop", sanitize_code(rec_obj["reason_code"], "recovery_stopped"), f"Role 4 (recovery) остановила выполнение ({rec_obj['reason_code']}).", None
                 if rec_obj["action"] == "escalate":
