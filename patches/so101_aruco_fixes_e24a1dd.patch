@@ -1,5 +1,5 @@
 diff --git a/robovlm/aruco_manipulation_plugin.py b/robovlm/aruco_manipulation_plugin.py
-index e81f32b..a99f5db 100644
+index e81f32b..3dedc60 100644
 --- a/robovlm/aruco_manipulation_plugin.py
 +++ b/robovlm/aruco_manipulation_plugin.py
 @@ -185,7 +185,8 @@ class ArucoManipulationPlugin(HighLevelActions):
@@ -334,6 +334,30 @@ index e81f32b..a99f5db 100644
          self._last_placed_object = held
          self._last_placement_verification = {"verified": verified, "support_id": support_id, **report}
          data = {"placement_verified": verified, "object_id": held, "target_id": support_id,
+@@ -666,6 +814,23 @@ class ArucoManipulationPlugin(HighLevelActions):
+             if box is None:
+                 return SkillResult("unknown", "placement_verification_unavailable", data={"failure_reason": "bin_not_visible"})
+             verified, report = self._verify_placement_rgb(object_id, box)
++            if (
++                verified is None
++                and report.get("reason") == "projected_safe_region_not_visible"
++                and self._calibrated
++                and self.sim._holding is None
++            ):
++                bx, by = float(box["world_xy_m"][0]), float(box["world_xy_m"][1])
++                hover_ok, _, _ = self._move_pinch_to([bx, by, 0.14], max_step_m=0.025)
++                if hover_ok:
++                    try:
++                        obs2 = self.observe()
++                        ok2, _, _ = self._board_status(obs2)
++                        box2 = self._locate_object(obs2, "box") if ok2 else None
++                        if box2 is not None:
++                            verified, report = self._verify_placement_rgb(object_id, box2)
++                    except Exception:
++                        pass
+             self._last_placement_verification = {"verified": verified, **report}
+             return SkillResult("success" if verified is True else "failed" if verified is False else "unknown",
+                                "" if verified is True else "PLACEMENT_FAILED" if verified is False else "placement_verification_unavailable",
 diff --git a/robovlm/aruco_stack.py b/robovlm/aruco_stack.py
 index 64a2621..50f11b9 100644
 --- a/robovlm/aruco_stack.py

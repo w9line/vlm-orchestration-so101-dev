@@ -572,7 +572,9 @@ def _parse_open_decision(raw: dict[str, Any]) -> dict[str, Any]:
     raise ValueError("Decision.type must be 'tool_call' or 'finish'")
 
 
-def _parse_aruco_tool_plan(raw: dict[str, Any]) -> dict[str, Any]:
+def _parse_aruco_tool_plan(
+    raw: dict[str, Any], *, expected_subtask_id: str | None = None
+) -> dict[str, Any]:
     """Strictly validate Role 2 (tool_plan) JSON output for ArUco tools."""
     if not isinstance(raw, dict):
         raise ValueError("tool_plan output must be a JSON object")
@@ -585,6 +587,8 @@ def _parse_aruco_tool_plan(raw: dict[str, Any]) -> dict[str, Any]:
     subtask_id = raw.get("subtask_id")
     if not isinstance(subtask_id, str) or not subtask_id.strip():
         raise ValueError("tool_plan.subtask_id must be a nonempty string")
+    if expected_subtask_id is not None and subtask_id.strip()[:64] != expected_subtask_id:
+        raise ValueError(f"tool_plan.subtask_id must equal active_subtask.subtask_id ({expected_subtask_id!r}), got {subtask_id!r}")
     raw_reason = raw.get("reason")
     if not isinstance(raw_reason, str) or not raw_reason.strip():
         raise ValueError("tool_plan.reason must be a nonempty string")
@@ -1348,7 +1352,7 @@ def run_open_tool_loop(
                     "tool_plan",
                     system_prompt=ARUCO_TOOL_PLAN_PROMPT,
                     payload=tp_payload,
-                    validator=_parse_aruco_tool_plan,
+                    validator=lambda raw, _st=st_id: _parse_aruco_tool_plan(raw, expected_subtask_id=_st),
                     input_summary=tp_summary,
                     subtask_id=st_id,
                     attach_frame=True,
@@ -1824,6 +1828,9 @@ def run_open_tool_loop(
             for u_i in unsatisfied_indices:
                 subtask_statuses[u_i] = "pending"
             pending_indices = sorted(set(unsatisfied_indices))
+            completed_subtasks[:] = [
+                subtasks[i] for i in range(len(subtasks)) if subtask_statuses[i] == "completed"
+            ]
             _emit(
                 {
                     "run_id": run_id,
