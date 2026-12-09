@@ -1,5 +1,5 @@
 diff --git a/robovlm/aruco_manipulation_plugin.py b/robovlm/aruco_manipulation_plugin.py
-index e81f32b..3dedc60 100644
+index e81f32b..72b764c 100644
 --- a/robovlm/aruco_manipulation_plugin.py
 +++ b/robovlm/aruco_manipulation_plugin.py
 @@ -185,7 +185,8 @@ class ArucoManipulationPlugin(HighLevelActions):
@@ -188,7 +188,53 @@ index e81f32b..3dedc60 100644
          carry_ok, carry_error, carry_reason = self._move_pinch_to([target_xy[0], target_xy[1], 0.12], max_step_m=0.025)
          self.sim._refresh_holding()
          if not carry_ok:
-@@ -524,6 +594,46 @@ class ArucoManipulationPlugin(HighLevelActions):
+@@ -483,19 +553,39 @@ class ArucoManipulationPlugin(HighLevelActions):
+         box = self._locate_object(observation, "box")
+         if box is None:
+             return self._failed("POSE_UNCERTAIN", {"failure_reason": "bin_lost_after_transfer", "holding_sensor": held}, retryable=True)
+-        target_xy = [float(v) for v in box["world_xy_m"]]
+-        align_ok, align_error, align_reason = self._move_pinch_to([target_xy[0], target_xy[1], 0.12], max_step_m=0.02)
++        bx, by = float(box["world_xy_m"][0]), float(box["world_xy_m"][1])
++        align_ok, align_error, align_reason = self._move_pinch_to([bx - 0.015, by, 0.15], max_step_m=0.02)
+         if not align_ok:
+             return self._failed("TARGET_UNREACHABLE", {"phase": "place_alignment", "residual_m": align_error, "failure_reason": align_reason})
+-        lower_ok, lower_error, lower_reason = self._move_pinch_to([target_xy[0], target_xy[1], 0.06], max_step_m=0.01)
++        # Check wrist RGB over box center to avoid dropping a second cube on top of an existing one.
++        tx, ty = bx, by
++        try:
++            rgb_w = self.sim.render("wrist")
++            existing_xy: list[tuple[float, float]] = []
++            for c_other in CUBE_COLORS:
++                if c_other == held:
++                    continue
++                blobs = self._wrist_color_centers(rgb_w, c_other)
++                if not blobs:
++                    continue
++                best_b = max(blobs, key=lambda b: b["area_px"])
++                wxy = self._wrist_pixel_to_base_z(best_b["uv"], 0.002 + CUBE_SIZE_M / 2.0 + 0.002)
++                if wxy is not None and math.hypot(wxy[0] - bx, wxy[1] - by) < 0.055:
++                    existing_xy.append((float(wxy[0]), float(wxy[1])))
++            if existing_xy:
++                candidates = ((0.022, -0.022), (0.022, 0.022), (-0.022, -0.022), (-0.022, 0.022))
++                off = max(candidates, key=lambda d: min(math.hypot((bx + d[0]) - cx, (by + d[1]) - cy) for cx, cy in existing_xy))
++                tx, ty = bx + off[0], by + off[1]
++        except Exception:
++            tx, ty = bx, by
++        lower_ok, lower_error, lower_reason = self._move_pinch_to([tx, ty, 0.055], max_step_m=0.01)
+         if not lower_ok:
+             return self._failed("TARGET_UNREACHABLE", {"phase": "place_approach", "residual_m": lower_error, "failure_reason": lower_reason})
+         release = self.sim.execute("release", {})
+         if not release.ok:
+             return self._failed("PLACEMENT_FAILED", {"phase": "release", "reason": release.reason, **dict(release.data)}, retryable=release.retryable)
+-        # Retreat vertically before using the wrist image; this clears the jaws
+-        # from the opening and makes the camera check independent of contact.
+-        retreat_ok, retreat_error, retreat_reason = self._move_pinch_to([target_xy[0], target_xy[1], 0.14], max_step_m=0.02)
++        # Retreat cleanly and center wrist camera over the full green box cavity.
++        retreat_ok, retreat_error, retreat_reason = self._move_pinch_to([bx - 0.015, by, 0.15], max_step_m=0.02)
+         if not retreat_ok:
+             return self._failed("PLACEMENT_FAILED", {"phase": "retreat", "residual_m": retreat_error, "failure_reason": retreat_reason})
+         self.sim._step(self.sim._to_ctrl(self.sim._from_ctrl()), 20)
+@@ -524,6 +614,46 @@ class ArucoManipulationPlugin(HighLevelActions):
              **report,
          }, duration_s=round(time.monotonic() - started, 4))
  
@@ -235,7 +281,7 @@ index e81f32b..3dedc60 100644
      def _stack_failed(self, held: str, support_id: str, reason: str,
                        data: Mapping[str, Any] | None = None) -> SkillResult:
          return self._failed(reason, {"failure_reason": reason, "object_id": held,
-@@ -548,7 +658,12 @@ class ArucoManipulationPlugin(HighLevelActions):
+@@ -548,7 +678,12 @@ class ArucoManipulationPlugin(HighLevelActions):
          if not ok:
              return self._failed(reason, dict(detail))
          try:
@@ -249,7 +295,7 @@ index e81f32b..3dedc60 100644
          except StackGeometryError as exc:
              return self._stack_failed(held, support_id, exc.reason, exc.detail)
          # Carry at a bounded clearance above the support top face, then
-@@ -569,7 +684,12 @@ class ArucoManipulationPlugin(HighLevelActions):
+@@ -569,7 +704,12 @@ class ArucoManipulationPlugin(HighLevelActions):
          if not ok:
              return self._failed(reason, {"phase": "destination_reobserve", **dict(detail)})
          try:
@@ -263,7 +309,7 @@ index e81f32b..3dedc60 100644
          except StackGeometryError as exc:
              return self._stack_failed(held, support_id, exc.reason, {"phase": "destination_reobserve", **exc.detail})
          align_ok, align_error, align_reason = self._move_pinch_to(
-@@ -577,11 +697,35 @@ class ArucoManipulationPlugin(HighLevelActions):
+@@ -577,11 +717,35 @@ class ArucoManipulationPlugin(HighLevelActions):
          if not align_ok:
              return self._stack_failed(held, support_id, "TARGET_UNREACHABLE", {"phase": "place_alignment", "residual_m": align_error,
                                                          "failure_reason": align_reason})
@@ -300,7 +346,7 @@ index e81f32b..3dedc60 100644
              self.sim._refresh_holding()
              if self.sim._holding != held:
                  pre_contact = True
-@@ -595,13 +739,12 @@ class ArucoManipulationPlugin(HighLevelActions):
+@@ -595,13 +759,12 @@ class ArucoManipulationPlugin(HighLevelActions):
              # Measured robot feedback only: the lower cube is touching a jaw
              # geom before the planned release height, i.e. it is already down.
              pre_contact = held in self.sim._jaw_contact_bodies()
@@ -318,7 +364,7 @@ index e81f32b..3dedc60 100644
          if not retreat_ok:
              return self._stack_failed(held, support_id, "PLACEMENT_FAILED", {"phase": "retreat", "residual_m": retreat_error,
                                                        "failure_reason": retreat_reason,
-@@ -615,8 +758,13 @@ class ArucoManipulationPlugin(HighLevelActions):
+@@ -615,8 +778,13 @@ class ArucoManipulationPlugin(HighLevelActions):
                  return SkillResult("unknown", "placement_verification_unavailable",
                                     data={"failure_reason": str(exc), **placement.as_dict()})
              self.sim._step(self.sim._to_ctrl(self.sim._from_ctrl()), 10)
@@ -334,7 +380,16 @@ index e81f32b..3dedc60 100644
          self._last_placed_object = held
          self._last_placement_verification = {"verified": verified, "support_id": support_id, **report}
          data = {"placement_verified": verified, "object_id": held, "target_id": support_id,
-@@ -666,6 +814,23 @@ class ArucoManipulationPlugin(HighLevelActions):
+@@ -651,7 +819,7 @@ class ArucoManipulationPlugin(HighLevelActions):
+         if action == "place":
+             return self._place(arguments)
+         if action == "verify_placement":
+-            object_id = self._last_placed_object
++            object_id = arguments.get("object_id") or self._last_placed_object
+             if object_id not in CUBE_COLORS:
+                 return self._failed("PLACEMENT_FAILED", {"failure_reason": "no_recent_placement_to_verify"})
+             try:
+@@ -666,6 +834,23 @@ class ArucoManipulationPlugin(HighLevelActions):
              if box is None:
                  return SkillResult("unknown", "placement_verification_unavailable", data={"failure_reason": "bin_not_visible"})
              verified, report = self._verify_placement_rgb(object_id, box)
@@ -345,7 +400,7 @@ index e81f32b..3dedc60 100644
 +                and self.sim._holding is None
 +            ):
 +                bx, by = float(box["world_xy_m"][0]), float(box["world_xy_m"][1])
-+                hover_ok, _, _ = self._move_pinch_to([bx, by, 0.14], max_step_m=0.025)
++                hover_ok, _, _ = self._move_pinch_to([bx - 0.015, by, 0.15], max_step_m=0.025)
 +                if hover_ok:
 +                    try:
 +                        obs2 = self.observe()
@@ -358,6 +413,19 @@ index e81f32b..3dedc60 100644
              self._last_placement_verification = {"verified": verified, **report}
              return SkillResult("success" if verified is True else "failed" if verified is False else "unknown",
                                 "" if verified is True else "PLACEMENT_FAILED" if verified is False else "placement_verification_unavailable",
+diff --git a/robovlm/aruco_sim.py b/robovlm/aruco_sim.py
+index 64c34db..f950506 100644
+--- a/robovlm/aruco_sim.py
++++ b/robovlm/aruco_sim.py
+@@ -265,7 +265,7 @@ class ArucoSO101SimPlugin(SO101SimPlugin):
+                     "world_xy_m": [round(float(base_xyz[0]), 5), round(float(base_xyz[1]), 5)],
+                     "board_xy_m": [round(float(board_xy[0]), 5), round(float(board_xy[1]), 5)],
+                     "z_m": round(float(base_xyz[2]), 5), "source": "aruco_rgb_known_bin_geometry",
+-                    "safe_half_extent_m": [0.030, 0.030], "bbox_fit_residual_px": round(residual_px, 2),
++                    "safe_half_extent_m": [0.038, 0.038], "bbox_fit_residual_px": round(residual_px, 2),
+                 }
+         return list(detections.values())
+ 
 diff --git a/robovlm/aruco_stack.py b/robovlm/aruco_stack.py
 index 64a2621..50f11b9 100644
 --- a/robovlm/aruco_stack.py

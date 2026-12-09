@@ -375,7 +375,9 @@ def _verify_open_tool_finish(
         return None
 
     if expected_obj is not None and expected_dest == "box" and "verify_placement" in allowed_map:
-        ver_res = plugin.invoke_tool("verify_placement", {})
+        vp_props = allowed_map["verify_placement"].input_schema.get("properties")
+        vp_args = {"object_id": expected_obj} if isinstance(vp_props, dict) and "object_id" in vp_props else {}
+        ver_res = plugin.invoke_tool("verify_placement", vp_args)
         out = ver_res.output if isinstance(ver_res.output, dict) else {}
         placed_ok = bool(ver_res.success and out.get("placement_verified") is True)
         verified_obj = out.get("object_id")

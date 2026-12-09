@@ -221,11 +221,19 @@ class ArucoToolsPluginAdapter:
                 desc = f"[verification] {fn.get('description', '')}".strip()
             else:
                 desc = str(fn.get("description") or "")
+            schema = dict(fn["parameters"])
+            if name == "verify_placement":
+                schema = {
+                    "type": "object",
+                    "properties": {"object_id": {"type": "string", "enum": ["red", "green", "blue", "yellow"]}},
+                    "required": [],
+                    "additionalProperties": False,
+                }
             specs.append(
                 ToolSpec(
                     name=name,
                     description=desc,
-                    input_schema=dict(fn["parameters"]),
+                    input_schema=schema,
                     preconditions=(),
                     errors=(),
                 )
@@ -335,6 +343,38 @@ class ArucoToolsPluginAdapter:
                     duration_ms=round((time.monotonic() - t0) * 1000.0, 2),
                     error=ErrorInfo(code="FRAME_UNAVAILABLE", message=str(exc), retryable=True),
                 )
+
+        if name == "verify_placement":
+            obj_id = args.get("object_id")
+            if obj_id is not None and obj_id not in {"red", "green", "blue", "yellow"}:
+                return ToolResult(
+                    action_id="verify-placement-invalid",
+                    tool="verify_placement",
+                    success=False,
+                    status="failed",
+                    duration_ms=0.0,
+                    error=ErrorInfo(code="INVALID_ARGUMENT", message="invalid object_id", retryable=False),
+                )
+            skill_res = self._plugin.execute("verify_placement", {"object_id": obj_id} if obj_id else {})
+            ok_vp = skill_res.status == "success"
+            out_vp = dict(skill_res.data) if isinstance(skill_res.data, dict) else {}
+            err_vp = None
+            if not ok_vp:
+                err_vp = ErrorInfo(
+                    code=str(skill_res.reason or skill_res.status or "PLACEMENT_FAILED"),
+                    message=str(out_vp.get("reason") or out_vp.get("failure_reason") or "placement verification failed"),
+                    retryable=bool(skill_res.retryable),
+                    details=out_vp,
+                )
+            return ToolResult(
+                action_id=f"verify-placement-{obj_id or 'last'}",
+                tool="verify_placement",
+                success=ok_vp,
+                status="completed" if ok_vp else "failed",
+                duration_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                output=out_vp,
+                error=err_vp,
+            )
 
         if name == "verify_zone":
             obj_id = args.get("object_id")
