@@ -387,6 +387,18 @@ def test_open_tool_loop_rejects_unavailable_observe_and_missing_held_object_id()
     assert info_empty["goal_satisfied"] is False
     assert info_empty["status"] == "unverified"
 
+    # Direct check: gripper_released=False must NOT pass even when held_object_id is None and verify_placement=True
+    ok_held, reason_held, info_held = _verify_open_tool_finish(
+        instruction="Положи красный кубик в зелёную коробку",
+        plugin=plugin,
+        allowed_map=allowed_map,
+        actions_executed=3,
+        fresh_obs={"held_object_id": None, "gripper_released": False},
+    )
+    assert ok_held is False
+    assert reason_held == "unverified_finish"
+    assert info_held["goal_satisfied"] is False
+
     # End-to-end loop check: observe fails on the final verification call -> stays unverified
     class _FailFinalObservePlugin(_FakeArucoPlugin):
         def __init__(self) -> None:
@@ -865,10 +877,18 @@ def test_aruco_tools_plugin_adapter_real_mujoco_pick_and_place() -> None:
             st_fail = plugin_zone.invoke_tool("verify_stack", {"object_id": "red", "support_id": "blue"})
             assert st_fail.success is False
 
+            # Verify observable gripper release signal transitions False (while holding) -> True (after release)
+            plugin_zone.invoke_tool("calibrate", {})
+            pick_chk = plugin_zone.invoke_tool("pick", {"object_id": "red"})
+            assert pick_chk.success is True
+            obs_while_holding = plugin_zone.invoke_tool("observe", {})
+            assert obs_while_holding.success is True
+            assert obs_while_holding.output["gripper_released"] is False
+            assert obs_while_holding.output["held_object_id"] == "held_by_pad_contact"
+            assert obs_while_holding.output["gripper_release_signal"] == "simulated_pad_contact+gripper_encoder"
+
             decisions_z = iter(
                 [
-                    {"type": "tool_call", "tool": "calibrate", "arguments": {}, "rationale": "cal"},
-                    {"type": "tool_call", "tool": "pick", "arguments": {"object_id": "red"}, "rationale": "pick red"},
                     {"type": "tool_call", "tool": "place_left", "arguments": {}, "rationale": "place left"},
                     {"type": "finish", "success": True, "reason": "goal_satisfied", "summary": "in left"},
                 ]
@@ -887,6 +907,9 @@ def test_aruco_tools_plugin_adapter_real_mujoco_pick_and_place() -> None:
             assert res_z.final_verify["goal_satisfied"] is True
             assert res_z.final_verify["source"] == "verify_zone"
             assert res_z.final_verify["verified_zone"] == "left"
+            assert res_z.final_observation is not None
+            assert res_z.final_observation["gripper_released"] is True
+            assert res_z.final_observation["held_object_id"] is None
 
             # Verify wrong zone ("right") rejects when cube is in "left"
             wrong_z = plugin_zone.invoke_tool("verify_zone", {"object_id": "red", "zone_id": "right"})

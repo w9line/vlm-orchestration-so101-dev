@@ -107,7 +107,7 @@ def find_so101_assets_root() -> Path:
     )
 
 
-def _format_observe_output(obs: Any) -> dict[str, Any]:
+def _format_observe_output(obs: Any, *, pad_contact_holding: bool | None = None) -> dict[str, Any]:
     robot_state = dict(obs.robot_state or {})
     scene_frame = obs.frames.get("scene")
     sim_time_s = (
@@ -148,16 +148,21 @@ def _format_observe_output(obs: Any) -> dict[str, Any]:
         )
 
     board = robot_state.get("board")
+    # Observable release signal from simulated pad contact + gripper encoder (no oracle object ID leak).
+    gripper_released: bool | None = (not pad_contact_holding) if pad_contact_holding is not None else None
+    held_marker = "held_by_pad_contact" if pad_contact_holding is True else None
     return {
         "observation_id": obs.observation_id,
         "sim_time_s": sim_time_s,
         "gripper": gripper_label,
         "gripper_pct": gripper_pct,
         "gripper_aperture_mm": aperture_mm,
+        "gripper_released": gripper_released,
+        "gripper_release_signal": "simulated_pad_contact+gripper_encoder" if pad_contact_holding is not None else None,
         "joints_deg": robot_state.get("joints_deg"),
         "tool_point_m": robot_state.get("tool_point_m"),
         "calibrated": bool(robot_state.get("calibrated", False)),
-        "held_object_id": None,  # RGB-only simulator never leaks oracle held object identity
+        "held_object_id": held_marker,
         "board": {
             "status": board.get("status") if isinstance(board, dict) else None,
             "reprojection_error_px": board.get("reprojection_error_px") if isinstance(board, dict) else None,
@@ -426,13 +431,20 @@ class ArucoToolsPluginAdapter:
         if name == "observe" and not args:
             try:
                 obs = self._plugin.observe()
+                sim = getattr(self._plugin, "sim", None)
+                pad_holding: bool | None = None
+                if sim is not None:
+                    if hasattr(sim, "_refresh_holding"):
+                        sim._refresh_holding()
+                    if hasattr(sim, "_holding"):
+                        pad_holding = sim._holding is not None
                 return ToolResult(
                     action_id=obs.observation_id,
                     tool="observe",
                     success=True,
                     status="completed",
                     duration_ms=round((time.monotonic() - t0) * 1000.0, 2),
-                    output=_format_observe_output(obs),
+                    output=_format_observe_output(obs, pad_contact_holding=pad_holding),
                 )
             except Exception as exc:  # noqa: BLE001
                 return ToolResult(
