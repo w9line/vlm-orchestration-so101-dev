@@ -55,6 +55,11 @@ _MOTION_TOOL_NAMES = frozenset(
         "locate",
         "pick",
         "place",
+        "lower",
+        "rotate",
+        "place_left",
+        "place_center",
+        "place_right",
     }
 )
 _VERIFICATION_TOOL_NAMES = frozenset({"verify_placement"})
