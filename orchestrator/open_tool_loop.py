@@ -41,6 +41,8 @@ OPEN_TOOL_SYSTEM_PROMPT = (
     "- If `scene_state.calibrated` is false and `calibrate` is in `allowed_tools`, call `calibrate` first before any motion.\n"
     "- Inspect `scene_state`, `recent_steps`, and any attached camera image BEFORE deciding every step.\n"
     "- If a tool fails with a retryable or physical error (e.g. GRASP_FAILED), re-observe or adjust strategy (`pick`, `move_to`, `move_small`, `grip`, `set_gripper`, `release`) within remaining budgets.\n"
+    "- If `pick`, `place`, or `calibrate` fails with `TARGET_UNREACHABLE` or `LOCALIZATION_FAILED` (the arm may be twisted in IK or blocking the ArUco board), call `home` FIRST to return to a clean posture before retrying; if `TARGET_UNREACHABLE` persists after `home`, stop honestly with `finish(success=false, reason=\"target_unreachable\")` instead of looping.\n"
+    "- For table-zone transfers (`left`/`center`/`right`), prefer `place_left`, `place_center`, or `place_right` over arbitrary `place_in_sector` coordinates.\n"
     "- Return `finish` with `success: true` ONLY after the target action has actually succeeded and been verified (e.g. `place` / `verify_placement`); the orchestrator always runs an independent verification check on fresh state before accepting success. Otherwise return `finish` with `success: false` if infeasible."
 )
 
