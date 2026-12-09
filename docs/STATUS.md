@@ -62,6 +62,7 @@
     git checkout -B local/combined-aruco-v2 b3d209e7e6f55a31d71bc268ddbeab084d352d29
     git merge --no-edit fa269ad480d3a0de86987c6faa4c0744ea87bfd7
     git merge --no-edit f9451945317a96e7e273a38879d10ea5ec851722
+    git merge --no-edit 29a0880cf15a308ebf051603c6c74278a8783c60  # (опционально: experimental sectors/adjacent/stack_cube)
     ```
 
 ## Известные ограничения

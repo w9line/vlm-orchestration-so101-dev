@@ -60,6 +60,9 @@ _MOTION_TOOL_NAMES = frozenset(
         "place_left",
         "place_center",
         "place_right",
+        "place_in_sector",
+        "place_adjacent_to",
+        "stack_cube",
     }
 )
 _VERIFICATION_TOOL_NAMES = frozenset({"verify_placement", "verify_zone", "verify_stack"})
