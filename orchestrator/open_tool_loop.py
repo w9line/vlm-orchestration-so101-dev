@@ -151,8 +151,8 @@ def _verify_open_tool_finish(
 
     obs_available = isinstance(fresh_obs, dict)
     has_held_field = obs_available and ("held_object_id" in fresh_obs)
-    gripper_released_val = fresh_obs.get("gripper_released") if obs_available else None
-    gripper_release_ok = (gripper_released_val is True) if (obs_available and "gripper_released" in fresh_obs) else True
+    has_release_field = obs_available and ("gripper_released" in fresh_obs)
+    gripper_release_ok = has_release_field and (fresh_obs["gripper_released"] is True)
     held_clear = has_held_field and (fresh_obs["held_object_id"] is None) and gripper_release_ok
 
     def _obs_error_detail() -> str | None:
@@ -160,6 +160,8 @@ def _verify_open_tool_finish(
             return "Свежее наблюдение (observe) недоступно; итог не подтверждён."
         if not has_held_field:
             return "В свежем наблюдении (observe) отсутствует поле held_object_id; итог не подтверждён."
+        if not has_release_field:
+            return "В свежем наблюдении (observe) отсутствует поле gripper_released; итог не подтверждён."
         if not gripper_release_ok or fresh_obs["held_object_id"] is not None:
             return "Датчик захвата показывает, что объект всё ещё удерживается (gripper_released != true)."
         return None

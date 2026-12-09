@@ -133,6 +133,7 @@ class _FakeArucoPlugin(RobotPlugin):
             "sim_time_s": 1.25,
             "calibrated": self.calibrated,
             "gripper": "holding" if self.held else "open",
+            "gripper_released": self.held is None,
             "held_object_id": self.held,
             "objects": [
                 {
@@ -398,6 +399,19 @@ def test_open_tool_loop_rejects_unavailable_observe_and_missing_held_object_id()
     assert ok_held is False
     assert reason_held == "unverified_finish"
     assert info_held["goal_satisfied"] is False
+
+    # Direct check: missing gripper_released field must NOT pass even when held_object_id is None and verify_placement=True
+    ok_missing_rel, reason_missing_rel, info_missing_rel = _verify_open_tool_finish(
+        instruction="Положи красный кубик в зелёную коробку",
+        plugin=plugin,
+        allowed_map=allowed_map,
+        actions_executed=3,
+        fresh_obs={"held_object_id": None},
+    )
+    assert ok_missing_rel is False
+    assert reason_missing_rel == "unverified_finish"
+    assert info_missing_rel["goal_satisfied"] is False
+    assert "gripper_released" in info_missing_rel["detail"]
 
     # End-to-end loop check: observe fails on the final verification call -> stays unverified
     class _FailFinalObservePlugin(_FakeArucoPlugin):
