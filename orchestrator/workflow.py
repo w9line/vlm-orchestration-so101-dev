@@ -345,6 +345,11 @@ def run_workflow(
             remaining_timeout_s=_remaining_timeout(),
             remaining_role_calls=remaining_calls,
         )
+        input_summary = {
+            k: v
+            for k, v in payload.items()
+            if not isinstance(v, (bytes, bytearray))
+        }
         _phase(f"role_{role}", state.actions_executed, role=role, obs_seq=state.obs_seq)
         hook_debits_in_call = 0
         try:
@@ -382,6 +387,7 @@ def run_workflow(
                     "format_repairs": 0,
                     "error_code": exc.code,
                     "error_detail": detail,
+                    "input_summary": input_summary,
                     "output": None,
                 }
             )
@@ -414,6 +420,7 @@ def run_workflow(
                     "error_code": exc.error_code,
                     "schema_field": exc.schema_field,
                     "attempt_diagnostics": diag_list,
+                    "input_summary": input_summary,
                     "output": None,
                 }
             )
@@ -443,6 +450,7 @@ def run_workflow(
                 "frame_camera": res.frame_camera,
                 "usage": res.usage,
                 "attempt_diagnostics": [dict(d) for d in res.attempt_diagnostics],
+                "input_summary": input_summary,
                 "output": res.parsed.to_dict(),
             }
         )
