@@ -468,7 +468,7 @@ class ArucoToolsPluginAdapter:
         raw = self._registry.invoke_tool(name, args)
         ok = bool(raw.get("success", False))
         status_raw = str(raw.get("status", "failed"))
-        mapped_status = "completed" if ok else ("failed" if status_raw != "unknown" else "unknown")
+        mapped_status = "completed" if ok else "failed"
 
         error_obj: ErrorInfo | None = None
         if not ok:
