@@ -17,6 +17,7 @@ from orchestrator.contracts import ErrorInfo, RobotPlugin, ToolResult, ToolSpec
 from orchestrator.open_tool_loop import (
     OpenToolLimits,
     OpenToolVLMClient,
+    _parse_goal_json,
     _verify_open_tool_finish,
     extract_aruco_goal,
     run_open_tool_loop,
@@ -36,6 +37,7 @@ class _FakeArucoPlugin(RobotPlugin):
         self.last_placed_object: str | None = None
         self.zone_placements: dict[str, str] = {}
         self.stack_placements: dict[str, str] = {}
+        self.motion_calls: list[tuple[str, dict[str, Any]]] = []
         self._rgb_b64 = base64.b64encode(bytes([120, 40, 40] * 16)).decode("ascii")
 
     def list_tools(self) -> list[ToolSpec]:
@@ -161,6 +163,8 @@ class _FakeArucoPlugin(RobotPlugin):
                 duration_ms=1.0,
             )
 
+        if name not in {"observe", "get_frame", "verify_placement", "verify_zone", "verify_stack"}:
+            self.motion_calls.append((name, dict(arguments)))
         if name == "observe":
             return _ok(self._obs_dict())
         if name == "get_frame":
@@ -701,6 +705,68 @@ def test_open_tool_loop_goal_parse_regressions_prohibition_error_and_substituted
     assert res_neg.reason == "negated_instruction"
     assert res_neg.steps_executed == 0
     assert res_neg.final_verify["goal_satisfied"] is False
+
+
+def test_open_tool_loop_strict_single_clause_and_four_table_regressions() -> None:
+    # Strict JSON validator rejects contradictory fields, extra keys, and non-string reason
+    with pytest.raises(ValueError):
+        _parse_goal_json({"kind": "box", "object_id": "red", "destination": "left", "support_id": "blue", "reason": ["bad"]})
+    with pytest.raises(ValueError):
+        _parse_goal_json({"kind": "box", "object_id": "red", "destination": "box", "support_id": None, "reason": "ok", "extra": 1})
+    with pytest.raises(ValueError):
+        _parse_goal_json({"kind": "other", "object_id": "red", "destination": None, "support_id": None, "reason": "ok"})
+
+    # All 4 tricky commands must NOT match fast extract_aruco_goal
+    tricky_cases = [
+        (
+            "Оставь жёлтый кубик в покое, даже если он справа",
+            {"kind": "negated", "object_id": None, "destination": None, "support_id": None, "reason": "leave alone"},
+            "negated_instruction",
+        ),
+        (
+            "Положи кубик справа рядом с жёлтым кубиком",
+            {"kind": "zone", "object_id": "yellow", "destination": "right", "support_id": None, "reason": "ambiguous landmark"},
+            "goal_confirmation_required",
+        ),
+        (
+            "Положи жёлтый кубик в коробку, затем перенеси его в центр",
+            {"kind": "other", "object_id": None, "destination": None, "support_id": None, "reason": "compound_two_step"},
+            "goal_confirmation_required",
+        ),
+        (
+            "Leave every cube alone",
+            {"kind": "other", "object_id": None, "destination": None, "support_id": None, "reason": "ambiguous"},
+            "goal_confirmation_required",
+        ),
+    ]
+
+    for cmd, parser_reply, expected_reason in tricky_cases:
+        assert extract_aruco_goal(cmd) == (None, None), f"fast parser must reject: {cmd}"
+        plugin = _FakeArucoPlugin()
+        replies = iter(
+            [
+                parser_reply,
+                {"type": "tool_call", "tool": "calibrate", "arguments": {}, "rationale": "should never run"},
+                {"type": "tool_call", "tool": "pick", "arguments": {"object_id": "yellow"}, "rationale": "should never run"},
+                {"type": "tool_call", "tool": "place_right", "arguments": {}, "rationale": "should never run"},
+            ]
+        )
+        client = OpenToolVLMClient(
+            VLMConfig(base_url="https://example.test/v1", model="test-vlm", api_key="sk-test", frame_mode="none"),
+            transport=lambda *_a: _resp(next(replies)),
+        )
+        res = run_open_tool_loop(
+            instruction=cmd,
+            client=client,
+            plugin=plugin,
+            limits=OpenToolLimits(max_actions=8, max_pick_attempts=3, timeout_s=30.0),
+        )
+        assert res.success is False
+        assert res.reason == expected_reason
+        assert res.steps_executed == 0
+        assert res.final_verify["goal_satisfied"] is False
+        assert res.final_report.status == "stopped"
+        assert plugin.motion_calls == [], f"no motion tools may run for: {cmd}"
 
 
 def test_open_tool_loop_enforces_pick_budget() -> None:

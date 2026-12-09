@@ -64,35 +64,37 @@ _ZONE_IDS = frozenset({"left", "center", "right"})
 def _parse_goal_json(raw: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError("Goal parse output must be a JSON object")
+    expected_keys = {"kind", "object_id", "destination", "support_id", "reason"}
+    if set(raw.keys()) != expected_keys:
+        raise ValueError(f"Goal parse keys must match {sorted(expected_keys)}, got {sorted(raw.keys())}")
     kind = raw.get("kind")
     if not isinstance(kind, str) or kind not in {"box", "zone", "stack", "negated", "other"}:
         raise ValueError(f"Unsupported goal kind: {kind!r}")
     obj = raw.get("object_id")
     dest = raw.get("destination")
     sup = raw.get("support_id")
-    reason = str(raw.get("reason") or "").strip()[:160]
-    if obj is not None:
-        if not isinstance(obj, str) or obj not in _CUBE_IDS:
-            raise ValueError(f"Invalid goal_parse.object_id: {obj!r}")
-    if dest is not None:
-        if not isinstance(dest, str) or dest not in (_ZONE_IDS | {"box"}):
-            raise ValueError(f"Invalid goal_parse.destination: {dest!r}")
-    if sup is not None:
-        if not isinstance(sup, str) or sup not in _CUBE_IDS:
-            raise ValueError(f"Invalid goal_parse.support_id: {sup!r}")
+    raw_reason = raw.get("reason")
+    if not isinstance(raw_reason, str):
+        raise ValueError(f"Invalid goal_parse.reason: expected str, got {type(raw_reason).__name__}")
+    reason = raw_reason.strip()[:160]
+    if obj is not None and (not isinstance(obj, str) or obj not in _CUBE_IDS):
+        raise ValueError(f"Invalid goal_parse.object_id: {obj!r}")
+    if dest is not None and (not isinstance(dest, str) or dest not in (_ZONE_IDS | {"box"})):
+        raise ValueError(f"Invalid goal_parse.destination: {dest!r}")
+    if sup is not None and (not isinstance(sup, str) or sup not in _CUBE_IDS):
+        raise ValueError(f"Invalid goal_parse.support_id: {sup!r}")
     if kind == "box":
-        if obj is None:
-            raise ValueError("goal_parse.kind='box' requires valid object_id")
-        dest = "box"
-        sup = None
+        if obj is None or dest != "box" or sup is not None:
+            raise ValueError("goal_parse.kind='box' requires object_id, destination='box', and support_id=null")
     elif kind == "zone":
-        if obj is None or dest not in _ZONE_IDS:
-            raise ValueError("goal_parse.kind='zone' requires valid object_id and zone destination")
-        sup = None
+        if obj is None or dest not in _ZONE_IDS or sup is not None:
+            raise ValueError("goal_parse.kind='zone' requires object_id, destination in left/center/right, and support_id=null")
     elif kind == "stack":
-        if obj is None or sup is None or obj == sup:
-            raise ValueError("goal_parse.kind='stack' requires distinct valid object_id and support_id")
-        dest = None
+        if obj is None or sup is None or obj == sup or dest is not None:
+            raise ValueError("goal_parse.kind='stack' requires distinct object_id/support_id and destination=null")
+    elif kind in {"negated", "other"}:
+        if obj is not None or dest is not None or sup is not None:
+            raise ValueError(f"goal_parse.kind={kind!r} requires object_id/destination/support_id to be null")
     return {"kind": kind, "object_id": obj, "destination": dest, "support_id": sup, "reason": reason}
 
 _BOX_COLOR_PHRASE_RE = re.compile(
@@ -138,42 +140,83 @@ _STACK_PREP_RE = re.compile(
 )
 
 
+_SINGLE_VERB = r"(?:положи(?:те)?|перенеси(?:те)?|перениси(?:те)?|перемести(?:те)?|поставь(?:те)?|убери(?:те)?|уложи(?:те)?|put|place|move|transfer|stack)"
+_COLOR_GROUP = r"(?:red|красн[а-я]*|green|зел[её]н[а-я]*|blue|син[а-я]*|голуб[а-я]*|yellow|ж[её]лт[а-я]*)"
+_CUBE_NOUN = r"(?:\s+(?:кубик|куб|cube|block))?"
+_ZONE_GROUP = r"(?:left|place_left|(?:в|на|с)?лев[а-я]*|center|centre|place_center|центр[а-я]*|посередин[а-я]*|середин[а-я]*|right|place_right|(?:в|на|с)?прав[а-я]*)"
+_TRAILING_TOOL_HINT_RE = re.compile(r"\s*\(\s*(?:place_left|place_center|place_right|stack_cube)\s*\)\s*$", flags=re.IGNORECASE)
+
+_BOX_FULLMATCH_RE = re.compile(
+    rf"^{_SINGLE_VERB}\s+(?:the\s+)?(?P<obj>{_COLOR_GROUP}){_CUBE_NOUN}\s+"
+    r"(?:в|во|in|into|to)\s+(?:the\s+)?(?:(?:зел[её]н[а-я]*|green)\s+)?"
+    r"(?:коробк[а-я]*|контейнер[а-я]*|корзин[а-я]*|ящик[а-я]*|box|bin|container)$",
+    flags=re.IGNORECASE,
+)
+_ZONE_FULLMATCH_RE = re.compile(
+    rf"^{_SINGLE_VERB}\s+(?:the\s+)?(?P<obj>{_COLOR_GROUP}){_CUBE_NOUN}\s+"
+    rf"(?:(?:в|во|на|по|to|in|into)\s+)?(?:the\s+)?(?P<zone>{_ZONE_GROUP})"
+    r"(?:\s+(?:зон[а-я]*|сторон[а-я]*|област[а-я]*|zone|side|area))?$",
+    flags=re.IGNORECASE,
+)
+_STACK_FULLMATCH_RE = re.compile(
+    rf"^{_SINGLE_VERB}\s+(?:the\s+)?(?P<upper>{_COLOR_GROUP}){_CUBE_NOUN}\s+"
+    r"(?:на|поверх|сверху(?:\s+на)?|on(?:\s+top\s+of)?|onto|over)\s+"
+    rf"(?:the\s+)?(?P<support>{_COLOR_GROUP}){_CUBE_NOUN}$",
+    flags=re.IGNORECASE,
+)
+
+
+def _canonical_color(token: str) -> str | None:
+    for color, pat in _COLOR_PATTERNS:
+        if pat.fullmatch(token.strip()):
+            return color
+    return None
+
+
+def _canonical_zone(token: str) -> str | None:
+    for zone, pat in _ZONE_PATTERNS:
+        if pat.fullmatch(token.strip()):
+            return zone
+    return None
+
+
 def has_negated_instruction(instruction: str) -> bool:
     """Return True when the instruction forbids/negates manipulation."""
     return bool(_NEGATION_RE.search(str(instruction or "").strip()))
 
 
 def extract_aruco_goal(instruction: str) -> tuple[str | None, str | None]:
-    """Extract (target_object, destination) for box, table-zone (left/center/right), or stack:<support>."""
-    text = str(instruction or "").strip()
-    if has_negated_instruction(text):
+    """Strictly fullmatch a single-clause positive box, zone, or stack instruction."""
+    raw = str(instruction or "").strip()
+    if not raw or has_negated_instruction(raw):
         return None, None
-    has_box = bool(_BOX_DEST_RE.search(text))
-    cleaned = _BOX_COLOR_PHRASE_RE.sub(" box ", text)
-    matched_colors = [color for color, pat in _COLOR_PATTERNS if pat.search(cleaned)]
+    normalized = _TRAILING_TOOL_HINT_RE.sub("", raw)
+    normalized = re.sub(r"\s+", " ", normalized).strip().rstrip(".!")
+    if not normalized:
+        return None, None
 
-    if has_box:
-        target_obj = matched_colors[0] if len(matched_colors) == 1 else None
-        return target_obj, "box"
+    m_box = _BOX_FULLMATCH_RE.fullmatch(normalized)
+    if m_box:
+        obj = _canonical_color(m_box.group("obj"))
+        return (obj, "box") if obj is not None else (None, None)
 
-    # Check cube-on-cube stack: "<upper_color> ... (на|поверх|on|onto|on top of) ... <support_color>"
-    color_hits: list[tuple[str, int, int]] = []
-    for m in _COLOR_TOKEN_RE.finditer(cleaned):
-        c_name = next((k for k, v in m.groupdict().items() if v is not None), None)
-        if c_name is not None:
-            color_hits.append((c_name, m.start(), m.end()))
-    if len(color_hits) == 2 and color_hits[0][0] != color_hits[1][0]:
-        between = cleaned[color_hits[0][2] : color_hits[1][1]]
-        if _STACK_PREP_RE.search(between):
-            return color_hits[0][0], f"stack:{color_hits[1][0]}"
+    m_stack = _STACK_FULLMATCH_RE.fullmatch(normalized)
+    if m_stack:
+        upper = _canonical_color(m_stack.group("upper"))
+        support = _canonical_color(m_stack.group("support"))
+        if upper is not None and support is not None and upper != support:
+            return upper, f"stack:{support}"
+        return None, None
 
-    # Check named table zones (left / center / right)
-    matched_zones = [zone for zone, pat in _ZONE_PATTERNS if pat.search(cleaned)]
-    if len(matched_colors) == 1 and len(matched_zones) == 1:
-        return matched_colors[0], matched_zones[0]
+    m_zone = _ZONE_FULLMATCH_RE.fullmatch(normalized)
+    if m_zone:
+        obj = _canonical_color(m_zone.group("obj"))
+        zone = _canonical_zone(m_zone.group("zone"))
+        if obj is not None and zone is not None:
+            return obj, zone
+        return None, None
 
-    target_obj = matched_colors[0] if len(matched_colors) == 1 else None
-    return target_obj, None
+    return None, None
 
 
 def _verify_open_tool_finish(
@@ -834,20 +877,23 @@ def run_open_tool_loop(
                     report_status="stopped",
                     headline_override="Команда отклонена до запуска (отрицание / запрет действия)",
                 )
-            if g_obj["kind"] in {"box", "zone", "stack"}:
-                proposed_str = (
-                    f"{g_obj['object_id']} → box"
-                    if g_obj["kind"] == "box"
-                    else f"{g_obj['object_id']} → {g_obj['destination']}"
-                    if g_obj["kind"] == "zone"
-                    else f"{g_obj['object_id']} на {g_obj['support_id']}"
-                )
+            if g_obj["kind"] in {"box", "zone", "stack", "other"}:
+                if g_obj["kind"] == "other":
+                    proposed_str = f"other ({g_obj.get('reason') or 'нестандартная/составная команда'})"
+                else:
+                    proposed_str = (
+                        f"{g_obj['object_id']} → box"
+                        if g_obj["kind"] == "box"
+                        else f"{g_obj['object_id']} → {g_obj['destination']}"
+                        if g_obj["kind"] == "zone"
+                        else f"{g_obj['object_id']} на {g_obj['support_id']}"
+                    )
                 return _finish(
                     False,
                     "goal_confirmation_required",
-                    f"Свободная формулировка неоднозначна; модель предложила цель ({proposed_str}). "
-                    "Уточните конкретный кубик (красный/зелёный/синий/жёлтый) и место назначения "
-                    "(коробка, left/center/right или опорный кубик) до запуска.",
+                    f"Команда неоднозначна или составная ({proposed_str}). "
+                    "Уточните односоставную команду с конкретным кубиком (красный/зелёный/синий/жёлтый) "
+                    "и местом назначения (коробка, left/center/right или опорный кубик) до запуска.",
                     verify_payload={
                         "status": "unverified",
                         "goal_satisfied": False,
