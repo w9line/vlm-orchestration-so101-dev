@@ -185,9 +185,9 @@ _STACK_NOVERB_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _SEQUENCE_SPLIT_RE = re.compile(
-    r"\s*(?:,\s*(?:а\s+потом|и\s+потом|а\s+затем|и\s+затем|потом|затем|после\s+этого|then|and\s+then)"
+    r"\s*(?:,\s*(?:а\s+потом|и\s+потом|а\s+затем|и\s+затем|потом|затем|после\s+этого|и|then|and\s+then|and)"
     r"|;\s*"
-    r"|\b(?:а\s+потом|и\s+потом|а\s+затем|и\s+затем|после\s+этого|and\s+then)\b)\s*",
+    r"|\b(?:а\s+потом|и\s+потом|а\s+затем|и\s+затем|после\s+этого|потом|затем|and\s+then|then|и|and)\b)\s*",
     flags=re.IGNORECASE,
 )
 

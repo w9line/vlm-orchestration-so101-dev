@@ -773,6 +773,9 @@ def test_open_tool_loop_strict_single_clause_and_four_table_regressions() -> Non
 def test_open_tool_loop_multi_step_verifies_all_subtasks_and_rejects_partial() -> None:
     cmd = "перениси синий куб влево а потом красный куб в зеленый контейнер"
     assert extract_aruco_goals(cmd) == [("blue", "left"), ("red", "box")]
+    assert extract_aruco_goals(
+        "перениси синий куб влево а потом красный куб в зеленый контейнер и зеленый куб вправо"
+    ) == [("blue", "left"), ("red", "box"), ("green", "right")]
     # Compound with pronoun or same cube twice must still be rejected
     assert extract_aruco_goals("Положи жёлтый кубик в коробку, затем перенеси его в центр") == []
     assert extract_aruco_goals("Положи красный кубик в коробку, а потом синий кубик в коробку") == []
