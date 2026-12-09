@@ -930,3 +930,42 @@ def test_aruco_tools_plugin_adapter_real_mujoco_pick_and_place() -> None:
             assert wrong_z.success is False
     finally:
         plugin_zone.close()
+
+    # Case 4: Real MuJoCo stack (calibrate -> pick(red) -> stack_cube(blue) -> finish) -> verify_stack passes, wrong support fails
+    plugin_stack = ArucoToolsPluginAdapter(seed=0)
+    try:
+        tools_s = {t.name for t in plugin_stack.list_tools()}
+        if {"stack_cube", "verify_stack"} <= tools_s:
+            decisions_s = iter(
+                [
+                    {"type": "tool_call", "tool": "calibrate", "arguments": {}, "rationale": "cal"},
+                    {"type": "tool_call", "tool": "pick", "arguments": {"object_id": "red"}, "rationale": "pick red"},
+                    {"type": "tool_call", "tool": "stack_cube", "arguments": {"target_object_id": "blue"}, "rationale": "stack red on blue"},
+                    {"type": "finish", "success": True, "reason": "goal_satisfied", "summary": "red stacked on blue"},
+                ]
+            )
+            client_s = OpenToolVLMClient(
+                VLMConfig(base_url="https://example.test/v1", model="test-vlm", api_key="sk-test", frame_mode="none"),
+                transport=lambda *_a: _resp(next(decisions_s)),
+            )
+            res_s = run_open_tool_loop(
+                instruction="Поставь красный кубик на синий кубик",
+                client=client_s,
+                plugin=plugin_stack,
+                limits=OpenToolLimits(max_actions=8, max_pick_attempts=3, timeout_s=120.0),
+            )
+            assert res_s.success is True
+            assert res_s.reason == "goal_satisfied"
+            assert res_s.final_verify["goal_satisfied"] is True
+            assert res_s.final_verify["source"] == "verify_stack"
+            assert res_s.final_verify["verified_object"] == "red"
+            assert res_s.final_verify["verified_support"] == "blue"
+            assert res_s.final_observation is not None
+            assert res_s.final_observation["gripper_released"] is True
+            assert res_s.final_observation["held_object_id"] is None
+
+            # Wrong support ("yellow") must reject on the same stacked scene
+            wrong_sup = plugin_stack.invoke_tool("verify_stack", {"object_id": "red", "support_id": "yellow"})
+            assert wrong_sup.success is False
+    finally:
+        plugin_stack.close()

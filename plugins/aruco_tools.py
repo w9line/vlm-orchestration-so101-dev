@@ -405,7 +405,13 @@ class ArucoToolsPluginAdapter:
                         output={"placement_verified": False, "object_id": obj_id, "support_id": support_id, "reason": exc.reason, **dict(exc.detail)},
                         error=ErrorInfo(code="PLACEMENT_FAILED", message=str(exc.reason), retryable=False),
                     )
-                verified, report = verify_stack_rgb(frames, upper_id=obj_id, support_id=support_id, placement=placement)
+                verified, report = verify_stack_rgb(
+                    frames,
+                    upper_id=obj_id,
+                    support_id=support_id,
+                    placement=placement,
+                    project_upper_xy=getattr(self._plugin, "_project_upper_cube_xy", None),
+                )
                 out = {"placement_verified": verified, "object_id": obj_id, "support_id": support_id, **dict(report)}
                 ok_s = verified is True
                 return ToolResult(
