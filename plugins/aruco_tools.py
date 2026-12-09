@@ -62,7 +62,7 @@ _MOTION_TOOL_NAMES = frozenset(
         "place_right",
     }
 )
-_VERIFICATION_TOOL_NAMES = frozenset({"verify_placement"})
+_VERIFICATION_TOOL_NAMES = frozenset({"verify_placement", "verify_zone", "verify_stack"})
 
 
 def find_aruco_tools_root() -> Path:
@@ -222,6 +222,38 @@ class ArucoToolsPluginAdapter:
                     errors=(),
                 )
             )
+        if hasattr(self._plugin, "_table_zone") and hasattr(self._plugin, "_verify_table_zone_rgb"):
+            specs.append(
+                ToolSpec(
+                    name="verify_zone",
+                    description="[verification] Independently verify a cube is stably resting in left/center/right table zone using two fresh RGB captures.",
+                    input_schema={
+                        "type": "object",
+                        "properties": {
+                            "object_id": {"type": "string", "enum": ["red", "green", "blue", "yellow"]},
+                            "zone_id": {"type": "string", "enum": ["left", "center", "right"]},
+                        },
+                        "required": ["object_id", "zone_id"],
+                        "additionalProperties": False,
+                    },
+                )
+            )
+        if hasattr(self._plugin, "_place_on_cube"):
+            specs.append(
+                ToolSpec(
+                    name="verify_stack",
+                    description="[verification] Independently verify upper cube is stably stacked on support cube using fresh RGB captures.",
+                    input_schema={
+                        "type": "object",
+                        "properties": {
+                            "object_id": {"type": "string", "enum": ["red", "green", "blue", "yellow"]},
+                            "support_id": {"type": "string", "enum": ["red", "green", "blue", "yellow"]},
+                        },
+                        "required": ["object_id", "support_id"],
+                        "additionalProperties": False,
+                    },
+                )
+            )
         specs.append(
             ToolSpec(
                 name="get_frame",
@@ -278,6 +310,117 @@ class ArucoToolsPluginAdapter:
                     status="failed",
                     duration_ms=round((time.monotonic() - t0) * 1000.0, 2),
                     error=ErrorInfo(code="FRAME_UNAVAILABLE", message=str(exc), retryable=True),
+                )
+
+        if name == "verify_zone":
+            obj_id = args.get("object_id")
+            zone_id = args.get("zone_id")
+            if obj_id not in {"red", "green", "blue", "yellow"} or zone_id not in {"left", "center", "right"}:
+                return ToolResult(
+                    action_id="verify-zone-invalid",
+                    tool="verify_zone",
+                    success=False,
+                    status="failed",
+                    duration_ms=0.0,
+                    error=ErrorInfo(code="INVALID_ARGUMENT", message="object_id and zone_id required", retryable=False),
+                )
+            if not (hasattr(self._plugin, "_table_zone") and hasattr(self._plugin, "_verify_table_zone_rgb")):
+                return ToolResult(
+                    action_id="verify-zone-unsupported",
+                    tool="verify_zone",
+                    success=False,
+                    status="failed",
+                    duration_ms=0.0,
+                    error=ErrorInfo(code="UNSUPPORTED", message="zone verification unavailable", retryable=False),
+                )
+            try:
+                zone = self._plugin._table_zone(zone_id)
+                verified, report = self._plugin._verify_table_zone_rgb(zone, obj_id)
+                out = {"placement_verified": verified, "object_id": obj_id, "zone_id": zone_id, **dict(report)}
+                ok_z = verified is True
+                return ToolResult(
+                    action_id=f"verify-zone-{obj_id}-{zone_id}",
+                    tool="verify_zone",
+                    success=ok_z,
+                    status="completed" if ok_z else "failed",
+                    duration_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                    output=out,
+                    error=None if ok_z else ErrorInfo(
+                        code="PLACEMENT_FAILED" if verified is False else "VERIFICATION_UNAVAILABLE",
+                        message=str(report.get("reason") or "zone verification failed"),
+                        retryable=False,
+                    ),
+                )
+            except Exception as exc:  # noqa: BLE001
+                return ToolResult(
+                    action_id="verify-zone-err",
+                    tool="verify_zone",
+                    success=False,
+                    status="failed",
+                    duration_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                    error=ErrorInfo(code="VERIFICATION_ERROR", message=str(exc), retryable=False),
+                )
+
+        if name == "verify_stack":
+            obj_id = args.get("object_id")
+            support_id = args.get("support_id")
+            if (
+                obj_id not in {"red", "green", "blue", "yellow"}
+                or support_id not in {"red", "green", "blue", "yellow"}
+                or obj_id == support_id
+            ):
+                return ToolResult(
+                    action_id="verify-stack-invalid",
+                    tool="verify_stack",
+                    success=False,
+                    status="failed",
+                    duration_ms=0.0,
+                    error=ErrorInfo(code="INVALID_ARGUMENT", message="distinct cube object_id and support_id required", retryable=False),
+                )
+            try:
+                from robovlm.aruco_stack import StackGeometryError, support_top_center, verify_stack_rgb
+
+                frames = []
+                for idx in range(2):
+                    frames.append(self._plugin.observe())
+                    if idx == 0:
+                        self._plugin.sim._step(self._plugin.sim._to_ctrl(self._plugin.sim._from_ctrl()), 8)
+                try:
+                    placement = support_top_center(frames[0], support_id, upper_id=obj_id)
+                except StackGeometryError as exc:
+                    return ToolResult(
+                        action_id=f"verify-stack-{obj_id}-{support_id}",
+                        tool="verify_stack",
+                        success=False,
+                        status="failed",
+                        duration_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                        output={"placement_verified": False, "object_id": obj_id, "support_id": support_id, "reason": exc.reason, **dict(exc.detail)},
+                        error=ErrorInfo(code="PLACEMENT_FAILED", message=str(exc.reason), retryable=False),
+                    )
+                verified, report = verify_stack_rgb(frames, upper_id=obj_id, support_id=support_id, placement=placement)
+                out = {"placement_verified": verified, "object_id": obj_id, "support_id": support_id, **dict(report)}
+                ok_s = verified is True
+                return ToolResult(
+                    action_id=f"verify-stack-{obj_id}-{support_id}",
+                    tool="verify_stack",
+                    success=ok_s,
+                    status="completed" if ok_s else "failed",
+                    duration_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                    output=out,
+                    error=None if ok_s else ErrorInfo(
+                        code="PLACEMENT_FAILED" if verified is False else "VERIFICATION_UNAVAILABLE",
+                        message=str(report.get("reason") or "stack verification failed"),
+                        retryable=False,
+                    ),
+                )
+            except Exception as exc:  # noqa: BLE001
+                return ToolResult(
+                    action_id="verify-stack-err",
+                    tool="verify_stack",
+                    success=False,
+                    status="failed",
+                    duration_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                    error=ErrorInfo(code="VERIFICATION_ERROR", message=str(exc), retryable=False),
                 )
 
         if name == "observe" and not args:

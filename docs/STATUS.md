@@ -54,6 +54,15 @@
   - Старый baseline зафиксирован в `archive/oracle-baseline-98f23cd` и теге `v0.3-oracle-baseline` на `98f23cd` (с живым стендом Real-Time без записей и заглушек, лимит `max_pick_attempts=10`).
   - Добавлен адаптер `plugins/aruco_tools.py` (`ArucoToolsPluginAdapter`, `720x1280`, warmup `observe()`, 13 инструментов включая `calibrate`, `observe`, `locate`, `pick`, `place(box)`, `move_to`, `move_small`, `set_gripper`, `grip`, `release`, `home`, `verify_placement`, `get_frame`).
   - Добавлен открытый цикл `orchestrator/open_tool_loop.py` (`OpenToolVLMClient`, `run_open_tool_loop`) без ограничения целей на `left/center/right`, подключён в `demo/server.py` и `demo/index.html` (`backend="aruco"`, `planner_mode="vlm_open_tools"`, переключение между `ArUco Tools` и `MuJoCo Oracle`).
+  - Независимая финальная проверка `finish(success=true)` подключена для всех трёх пресетов ArUco v2 (`box` → `verify_placement`, зоны `left`/`center`/`right` → `verify_zone`, укладка кубик-на-кубик → `verify_stack`) с обязательным свежим `observe` (`held_object_id=None`) и блокировкой отрицательных команд до первого движения.
+  - **Воспроизводимая сборка `so101_ArUco-tools` v2 на другом ноутбуке** (до merge в `origin/main`):
+    ```bash
+    git clone https://github.com/w9line/so101_ArUco-tools.git ../so101_ArUco-tools
+    cd ../so101_ArUco-tools && git fetch --all
+    git checkout -B local/combined-aruco-v2 b3d209e7e6f55a31d71bc268ddbeab084d352d29
+    git merge --no-edit fa269ad480d3a0de86987c6faa4c0744ea87bfd7
+    git merge --no-edit f9451945317a96e7e273a38879d10ea5ec851722
+    ```
 
 ## Известные ограничения
 1. **Проходимость разных кубиков в `so101-oracle-backend@234b140`:** в ходе проверки `seeds 0..4` подтверждено, что `blue_cube_01` на `seeds 0..3` даёт `TARGET_UNREACHABLE`/`GRASP_FAILED`, а `green_cube_01` на `seed=0` даёт `GRASP_FAILED` + `OBJECT_LOST` на `place` (исчерпывая `max_pick_attempts=2`). Эти ограничения физики бэкенда фиксируются честно и не маскируются оркестратором.

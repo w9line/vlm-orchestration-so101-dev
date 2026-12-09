@@ -34,6 +34,8 @@ class _FakeArucoPlugin(RobotPlugin):
         self.held: str | None = None
         self.placed_in_box = False
         self.last_placed_object: str | None = None
+        self.zone_placements: dict[str, str] = {}
+        self.stack_placements: dict[str, str] = {}
         self._rgb_b64 = base64.b64encode(bytes([120, 40, 40] * 16)).decode("ascii")
 
     def list_tools(self) -> list[ToolSpec]:
@@ -60,18 +62,59 @@ class _FakeArucoPlugin(RobotPlugin):
             ),
             ToolSpec(
                 name="place",
-                description="Place into box",
+                description="Place into box or onto support cube",
                 input_schema={
                     "type": "object",
-                    "properties": {"target_id": {"type": "string", "enum": ["box"]}},
+                    "properties": {"target_id": {"type": "string", "enum": ["box", "red", "green", "blue", "yellow"]}},
                     "required": ["target_id"],
                     "additionalProperties": False,
                 },
             ),
             ToolSpec(
+                name="place_left",
+                description="Place held cube in left zone",
+                input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+            ),
+            ToolSpec(
+                name="place_center",
+                description="Place held cube in center zone",
+                input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+            ),
+            ToolSpec(
+                name="place_right",
+                description="Place held cube in right zone",
+                input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+            ),
+            ToolSpec(
                 name="verify_placement",
                 description="[verification] Verify last placed cube in box",
                 input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+            ),
+            ToolSpec(
+                name="verify_zone",
+                description="[verification] Verify cube in zone",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "object_id": {"type": "string", "enum": ["red", "green", "blue", "yellow"]},
+                        "zone_id": {"type": "string", "enum": ["left", "center", "right"]},
+                    },
+                    "required": ["object_id", "zone_id"],
+                    "additionalProperties": False,
+                },
+            ),
+            ToolSpec(
+                name="verify_stack",
+                description="[verification] Verify upper cube stacked on support cube",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "object_id": {"type": "string", "enum": ["red", "green", "blue", "yellow"]},
+                        "support_id": {"type": "string", "enum": ["red", "green", "blue", "yellow"]},
+                    },
+                    "required": ["object_id", "support_id"],
+                    "additionalProperties": False,
+                },
             ),
             ToolSpec(
                 name="get_frame",
@@ -142,14 +185,38 @@ class _FakeArucoPlugin(RobotPlugin):
             if self.held is None:
                 return _err("NOT_HOLDING", "Nothing held", retryable=True)
             placed = self.held
+            target = str(arguments["target_id"])
             self.held = None
-            self.placed_in_box = True
             self.last_placed_object = placed
-            return _ok({"placement_verified": True, "object_id": placed})
+            if target == "box":
+                self.placed_in_box = True
+                return _ok({"placement_verified": True, "object_id": placed, "target_id": "box"})
+            self.stack_placements[placed] = target
+            return _ok({"placement_verified": True, "object_id": placed, "target_id": target, "relation": "cube_on_cube"})
+        if name in {"place_left", "place_center", "place_right"}:
+            if self.held is None:
+                return _err("NOT_HOLDING", "Nothing held", retryable=True)
+            zone = name.split("_", 1)[1]
+            placed = self.held
+            self.held = None
+            self.zone_placements[placed] = zone
+            return _ok({"placement_verified": True, "object_id": placed, "zone_id": zone})
         if name == "verify_placement":
             if not self.placed_in_box or self.last_placed_object is None:
                 return _err("PLACEMENT_FAILED", "no_recent_placement_to_verify", retryable=False)
             return _ok({"placement_verified": True, "object_id": self.last_placed_object, "reason": "stable_inside_safe_region"})
+        if name == "verify_zone":
+            obj_id = str(arguments["object_id"])
+            zone_id = str(arguments["zone_id"])
+            if self.zone_placements.get(obj_id) == zone_id:
+                return _ok({"placement_verified": True, "object_id": obj_id, "zone_id": zone_id, "reason": "stable_rgb_object_inside_table_zone"})
+            return _err("PLACEMENT_FAILED", "placed_object_outside_zone", retryable=False)
+        if name == "verify_stack":
+            obj_id = str(arguments["object_id"])
+            sup_id = str(arguments["support_id"])
+            if self.stack_placements.get(obj_id) == sup_id:
+                return _ok({"placement_verified": True, "object_id": obj_id, "support_id": sup_id, "reason": "stable_over_support"})
+            return _err("PLACEMENT_FAILED", "upper_not_over_support", retryable=False)
         return _err("UNKNOWN_TOOL", name, retryable=False)
 
     def admin_reset(self, *, seed: int = 0, scenario: str = "tabletop") -> None:
@@ -397,6 +464,121 @@ def test_open_tool_loop_blocks_negated_instructions_with_zero_motions() -> None:
         assert res.final_verify["goal_satisfied"] is False
         assert res.final_report.status == "stopped"
         assert transport_called is False
+
+
+def test_open_tool_loop_verifies_zone_and_rejects_wrong_zone() -> None:
+    assert extract_aruco_goal("Положи красный кубик в левую зону (place_left)") == ("red", "left")
+    assert extract_aruco_goal("Put yellow cube in right zone") == ("yellow", "right")
+    assert extract_aruco_goal("Не клади красный кубик в левую зону") == (None, None)
+
+    # Correct zone: red -> left
+    plugin_ok = _FakeArucoPlugin()
+    decisions_ok = iter(
+        [
+            {"type": "tool_call", "tool": "calibrate", "arguments": {}, "rationale": "cal"},
+            {"type": "tool_call", "tool": "pick", "arguments": {"object_id": "red"}, "rationale": "pick"},
+            {"type": "tool_call", "tool": "place_left", "arguments": {}, "rationale": "place left"},
+            {"type": "finish", "success": True, "reason": "goal_satisfied", "summary": "done"},
+        ]
+    )
+    client_ok = OpenToolVLMClient(
+        VLMConfig(base_url="https://example.test/v1", model="test-vlm", api_key="sk-test", frame_mode="none"),
+        transport=lambda *_a: _resp(next(decisions_ok)),
+    )
+    res_ok = run_open_tool_loop(
+        instruction="Положи красный кубик в левую зону (place_left)",
+        client=client_ok,
+        plugin=plugin_ok,
+        limits=OpenToolLimits(max_actions=8, max_pick_attempts=3, timeout_s=30.0),
+    )
+    assert res_ok.success is True
+    assert res_ok.reason == "goal_satisfied"
+    assert res_ok.final_verify["goal_satisfied"] is True
+    assert res_ok.final_verify["source"] == "verify_zone"
+    assert res_ok.final_verify["verified_zone"] == "left"
+
+    # Wrong zone: asked left, model placed in right -> MUST NOT be green
+    plugin_wrong = _FakeArucoPlugin()
+    decisions_wrong = iter(
+        [
+            {"type": "tool_call", "tool": "calibrate", "arguments": {}, "rationale": "cal"},
+            {"type": "tool_call", "tool": "pick", "arguments": {"object_id": "red"}, "rationale": "pick"},
+            {"type": "tool_call", "tool": "place_right", "arguments": {}, "rationale": "wrong zone"},
+            {"type": "finish", "success": True, "reason": "goal_satisfied", "summary": "done"},
+        ]
+    )
+    client_wrong = OpenToolVLMClient(
+        VLMConfig(base_url="https://example.test/v1", model="test-vlm", api_key="sk-test", frame_mode="none"),
+        transport=lambda *_a: _resp(next(decisions_wrong)),
+    )
+    res_wrong = run_open_tool_loop(
+        instruction="Положи красный кубик в левую зону (place_left)",
+        client=client_wrong,
+        plugin=plugin_wrong,
+        limits=OpenToolLimits(max_actions=8, max_pick_attempts=3, timeout_s=30.0),
+    )
+    assert res_wrong.success is False
+    assert res_wrong.reason == "unverified_finish"
+    assert res_wrong.final_verify["goal_satisfied"] is False
+    assert res_wrong.final_verify["source"] == "verify_zone"
+
+
+def test_open_tool_loop_verifies_stack_and_rejects_wrong_support() -> None:
+    assert extract_aruco_goal("Поставь красный кубик на синий кубик") == ("red", "stack:blue")
+    assert extract_aruco_goal("Stack green cube on top of yellow cube") == ("green", "stack:yellow")
+    assert extract_aruco_goal("Do not stack red cube on blue cube") == (None, None)
+
+    # Correct stack: red on blue
+    plugin_ok = _FakeArucoPlugin()
+    decisions_ok = iter(
+        [
+            {"type": "tool_call", "tool": "calibrate", "arguments": {}, "rationale": "cal"},
+            {"type": "tool_call", "tool": "pick", "arguments": {"object_id": "red"}, "rationale": "pick"},
+            {"type": "tool_call", "tool": "place", "arguments": {"target_id": "blue"}, "rationale": "stack on blue"},
+            {"type": "finish", "success": True, "reason": "goal_satisfied", "summary": "stacked"},
+        ]
+    )
+    client_ok = OpenToolVLMClient(
+        VLMConfig(base_url="https://example.test/v1", model="test-vlm", api_key="sk-test", frame_mode="none"),
+        transport=lambda *_a: _resp(next(decisions_ok)),
+    )
+    res_ok = run_open_tool_loop(
+        instruction="Поставь красный кубик на синий кубик",
+        client=client_ok,
+        plugin=plugin_ok,
+        limits=OpenToolLimits(max_actions=8, max_pick_attempts=3, timeout_s=30.0),
+    )
+    assert res_ok.success is True
+    assert res_ok.reason == "goal_satisfied"
+    assert res_ok.final_verify["goal_satisfied"] is True
+    assert res_ok.final_verify["source"] == "verify_stack"
+    assert res_ok.final_verify["verified_object"] == "red"
+    assert res_ok.final_verify["verified_support"] == "blue"
+
+    # Wrong support: asked red on blue, model placed red on yellow -> MUST NOT be green
+    plugin_wrong = _FakeArucoPlugin()
+    decisions_wrong = iter(
+        [
+            {"type": "tool_call", "tool": "calibrate", "arguments": {}, "rationale": "cal"},
+            {"type": "tool_call", "tool": "pick", "arguments": {"object_id": "red"}, "rationale": "pick"},
+            {"type": "tool_call", "tool": "place", "arguments": {"target_id": "yellow"}, "rationale": "wrong support"},
+            {"type": "finish", "success": True, "reason": "goal_satisfied", "summary": "stacked"},
+        ]
+    )
+    client_wrong = OpenToolVLMClient(
+        VLMConfig(base_url="https://example.test/v1", model="test-vlm", api_key="sk-test", frame_mode="none"),
+        transport=lambda *_a: _resp(next(decisions_wrong)),
+    )
+    res_wrong = run_open_tool_loop(
+        instruction="Поставь красный кубик на синий кубик",
+        client=client_wrong,
+        plugin=plugin_wrong,
+        limits=OpenToolLimits(max_actions=8, max_pick_attempts=3, timeout_s=30.0),
+    )
+    assert res_wrong.success is False
+    assert res_wrong.reason == "unverified_finish"
+    assert res_wrong.final_verify["goal_satisfied"] is False
+    assert res_wrong.final_verify["source"] == "verify_stack"
 
 
 def test_open_tool_loop_enforces_pick_budget() -> None:
@@ -673,3 +855,41 @@ def test_aruco_tools_plugin_adapter_real_mujoco_pick_and_place() -> None:
         assert frame.output["height"] == 720
     finally:
         plugin.close()
+
+    # Case 3: Real MuJoCo zone transfer (red -> left) + wrong-zone rejection (right) + unstacked verify_stack rejection
+    plugin_zone = ArucoToolsPluginAdapter(seed=0)
+    try:
+        tools_z = {t.name for t in plugin_zone.list_tools()}
+        if {"place_left", "verify_zone", "verify_stack"} <= tools_z:
+            # Unstacked cubes on table must fail verify_stack
+            st_fail = plugin_zone.invoke_tool("verify_stack", {"object_id": "red", "support_id": "blue"})
+            assert st_fail.success is False
+
+            decisions_z = iter(
+                [
+                    {"type": "tool_call", "tool": "calibrate", "arguments": {}, "rationale": "cal"},
+                    {"type": "tool_call", "tool": "pick", "arguments": {"object_id": "red"}, "rationale": "pick red"},
+                    {"type": "tool_call", "tool": "place_left", "arguments": {}, "rationale": "place left"},
+                    {"type": "finish", "success": True, "reason": "goal_satisfied", "summary": "in left"},
+                ]
+            )
+            client_z = OpenToolVLMClient(
+                VLMConfig(base_url="https://example.test/v1", model="test-vlm", api_key="sk-test", frame_mode="none"),
+                transport=lambda *_a: _resp(next(decisions_z)),
+            )
+            res_z = run_open_tool_loop(
+                instruction="Положи красный кубик в левую зону (place_left)",
+                client=client_z,
+                plugin=plugin_zone,
+                limits=OpenToolLimits(max_actions=8, max_pick_attempts=3, timeout_s=120.0),
+            )
+            assert res_z.success is True
+            assert res_z.final_verify["goal_satisfied"] is True
+            assert res_z.final_verify["source"] == "verify_zone"
+            assert res_z.final_verify["verified_zone"] == "left"
+
+            # Verify wrong zone ("right") rejects when cube is in "left"
+            wrong_z = plugin_zone.invoke_tool("verify_zone", {"object_id": "red", "zone_id": "right"})
+            assert wrong_z.success is False
+    finally:
+        plugin_zone.close()

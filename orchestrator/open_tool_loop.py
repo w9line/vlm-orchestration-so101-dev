@@ -71,22 +71,57 @@ _NEGATION_RE = re.compile(
 )
 
 
+_ZONE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("left", re.compile(r"\b(?:left|place_left|лев[а-я]*)\b", flags=re.IGNORECASE)),
+    ("center", re.compile(r"\b(?:center|centre|place_center|центр[а-я]*|посередин[а-я]*)\b", flags=re.IGNORECASE)),
+    ("right", re.compile(r"\b(?:right|place_right|прав[а-я]*)\b", flags=re.IGNORECASE)),
+)
+_COLOR_TOKEN_RE = re.compile(
+    r"\b(?:(?P<red>red|красн[а-я]*)|(?P<green>green|зел[её]н[а-я]*)|(?P<blue>blue|син[а-я]*|голуб[а-я]*)|(?P<yellow>yellow|ж[её]лт[а-я]*))\b",
+    flags=re.IGNORECASE,
+)
+_STACK_PREP_RE = re.compile(
+    r"\b(?:на|поверх|сверху(?:\s+на)?|on(?:\s+top\s+of)?|onto|over)\b",
+    flags=re.IGNORECASE,
+)
+
+
 def has_negated_instruction(instruction: str) -> bool:
     """Return True when the instruction forbids/negates manipulation."""
     return bool(_NEGATION_RE.search(str(instruction or "").strip()))
 
 
 def extract_aruco_goal(instruction: str) -> tuple[str | None, str | None]:
-    """Extract (target_object, destination) from positive RU/EN tabletop box-transfer instructions."""
+    """Extract (target_object, destination) for box, table-zone (left/center/right), or stack:<support>."""
     text = str(instruction or "").strip()
     if has_negated_instruction(text):
         return None, None
     has_box = bool(_BOX_DEST_RE.search(text))
     cleaned = _BOX_COLOR_PHRASE_RE.sub(" box ", text)
     matched_colors = [color for color, pat in _COLOR_PATTERNS if pat.search(cleaned)]
+
+    if has_box:
+        target_obj = matched_colors[0] if len(matched_colors) == 1 else None
+        return target_obj, "box"
+
+    # Check cube-on-cube stack: "<upper_color> ... (на|поверх|on|onto|on top of) ... <support_color>"
+    color_hits: list[tuple[str, int, int]] = []
+    for m in _COLOR_TOKEN_RE.finditer(cleaned):
+        c_name = next((k for k, v in m.groupdict().items() if v is not None), None)
+        if c_name is not None:
+            color_hits.append((c_name, m.start(), m.end()))
+    if len(color_hits) == 2 and color_hits[0][0] != color_hits[1][0]:
+        between = cleaned[color_hits[0][2] : color_hits[1][1]]
+        if _STACK_PREP_RE.search(between):
+            return color_hits[0][0], f"stack:{color_hits[1][0]}"
+
+    # Check named table zones (left / center / right)
+    matched_zones = [zone for zone, pat in _ZONE_PATTERNS if pat.search(cleaned)]
+    if len(matched_colors) == 1 and len(matched_zones) == 1:
+        return matched_colors[0], matched_zones[0]
+
     target_obj = matched_colors[0] if len(matched_colors) == 1 else None
-    destination = "box" if has_box else None
-    return target_obj, destination
+    return target_obj, None
 
 
 def _verify_open_tool_finish(
@@ -114,15 +149,25 @@ def _verify_open_tool_finish(
             },
         )
 
+    obs_available = isinstance(fresh_obs, dict)
+    has_held_field = obs_available and ("held_object_id" in fresh_obs)
+    held_clear = has_held_field and (fresh_obs["held_object_id"] is None)
+
+    def _obs_error_detail() -> str | None:
+        if not obs_available:
+            return "Свежее наблюдение (observe) недоступно; итог не подтверждён."
+        if not has_held_field:
+            return "В свежем наблюдении (observe) отсутствует поле held_object_id; итог не подтверждён."
+        if not held_clear:
+            return "Захват всё ещё удерживает объект после завершения."
+        return None
+
     if expected_obj is not None and expected_dest == "box" and "verify_placement" in allowed_map:
         ver_res = plugin.invoke_tool("verify_placement", {})
         out = ver_res.output if isinstance(ver_res.output, dict) else {}
         placed_ok = bool(ver_res.success and out.get("placement_verified") is True)
         verified_obj = out.get("object_id")
         obj_matches = verified_obj == expected_obj
-        obs_available = isinstance(fresh_obs, dict)
-        has_held_field = obs_available and ("held_object_id" in fresh_obs)
-        held_clear = has_held_field and (fresh_obs["held_object_id"] is None)
 
         if placed_ok and obj_matches and held_clear:
             return (
@@ -144,14 +189,8 @@ def _verify_open_tool_finish(
             detail = f"verify_placement={ver_res.error.code}: {ver_res.error.message}"
         elif placed_ok and not obj_matches:
             detail = f"verify_placement подтвердил объект '{verified_obj}', а требовался '{expected_obj}'."
-        elif not obs_available:
-            detail = "Свежее наблюдение (observe) недоступно; итог не подтверждён."
-        elif not has_held_field:
-            detail = "В свежем наблюдении (observe) отсутствует поле held_object_id; итог не подтверждён."
-        elif not held_clear:
-            detail = "Захват всё ещё удерживает объект после завершения."
         else:
-            detail = f"verify_placement не подтвердил размещение '{expected_obj}' в 'box'."
+            detail = _obs_error_detail() or f"verify_placement не подтвердил размещение '{expected_obj}' в 'box'."
 
         return (
             False,
@@ -164,6 +203,113 @@ def _verify_open_tool_finish(
                 "expected_object": expected_obj,
                 "verified_object": verified_obj,
                 "destination": "box",
+                "detail": detail,
+            },
+        )
+
+    if expected_obj is not None and expected_dest in {"left", "center", "right"} and "verify_zone" in allowed_map:
+        ver_res = plugin.invoke_tool("verify_zone", {"object_id": expected_obj, "zone_id": expected_dest})
+        out = ver_res.output if isinstance(ver_res.output, dict) else {}
+        placed_ok = bool(ver_res.success and out.get("placement_verified") is True)
+        verified_obj = out.get("object_id")
+        verified_zone = out.get("zone_id")
+        matches = verified_obj == expected_obj and verified_zone == expected_dest
+
+        if placed_ok and matches and held_clear:
+            return (
+                True,
+                "goal_satisfied",
+                {
+                    "status": "satisfied",
+                    "goal_satisfied": True,
+                    "model_claimed_success": True,
+                    "source": "verify_zone",
+                    "expected_object": expected_obj,
+                    "verified_object": verified_obj,
+                    "destination": expected_dest,
+                    "verified_zone": verified_zone,
+                    "detail": str(out.get("reason") or "zone_verified"),
+                },
+            )
+
+        if ver_res.error is not None:
+            detail = f"verify_zone={ver_res.error.code}: {ver_res.error.message}"
+        elif placed_ok and not matches:
+            detail = f"verify_zone подтвердил ({verified_obj}, {verified_zone}), а требовалось ({expected_obj}, {expected_dest})."
+        else:
+            detail = _obs_error_detail() or f"verify_zone не подтвердил '{expected_obj}' в зоне '{expected_dest}'."
+
+        return (
+            False,
+            "unverified_finish",
+            {
+                "status": "unverified",
+                "goal_satisfied": False,
+                "model_claimed_success": True,
+                "source": "verify_zone",
+                "expected_object": expected_obj,
+                "verified_object": verified_obj,
+                "destination": expected_dest,
+                "verified_zone": verified_zone,
+                "detail": detail,
+            },
+        )
+
+    if (
+        expected_obj is not None
+        and isinstance(expected_dest, str)
+        and expected_dest.startswith("stack:")
+        and "verify_stack" in allowed_map
+    ):
+        expected_support = expected_dest.split(":", 1)[1]
+        ver_res = plugin.invoke_tool("verify_stack", {"object_id": expected_obj, "support_id": expected_support})
+        out = ver_res.output if isinstance(ver_res.output, dict) else {}
+        placed_ok = bool(ver_res.success and out.get("placement_verified") is True)
+        verified_obj = out.get("object_id")
+        verified_support = out.get("support_id")
+        matches = verified_obj == expected_obj and verified_support == expected_support
+
+        if placed_ok and matches and held_clear:
+            return (
+                True,
+                "goal_satisfied",
+                {
+                    "status": "satisfied",
+                    "goal_satisfied": True,
+                    "model_claimed_success": True,
+                    "source": "verify_stack",
+                    "expected_object": expected_obj,
+                    "verified_object": verified_obj,
+                    "expected_support": expected_support,
+                    "verified_support": verified_support,
+                    "destination": expected_dest,
+                    "detail": str(out.get("reason") or "stack_verified"),
+                },
+            )
+
+        if ver_res.error is not None:
+            detail = f"verify_stack={ver_res.error.code}: {ver_res.error.message}"
+        elif placed_ok and not matches:
+            detail = (
+                f"verify_stack подтвердил ({verified_obj} на {verified_support}), "
+                f"а требовалось ({expected_obj} на {expected_support})."
+            )
+        else:
+            detail = _obs_error_detail() or f"verify_stack не подтвердил '{expected_obj}' на опоре '{expected_support}'."
+
+        return (
+            False,
+            "unverified_finish",
+            {
+                "status": "unverified",
+                "goal_satisfied": False,
+                "model_claimed_success": True,
+                "source": "verify_stack",
+                "expected_object": expected_obj,
+                "verified_object": verified_obj,
+                "expected_support": expected_support,
+                "verified_support": verified_support,
+                "destination": expected_dest,
                 "detail": detail,
             },
         )
@@ -471,13 +617,20 @@ def run_open_tool_loop(
 
     _phase("tool_catalog", 0, "Чтение каталога инструментов плагина")
     all_specs: list[ToolSpec] = plugin.list_tools()
-    allowed_map: dict[str, ToolSpec] = {s.name: s for s in all_specs if s.name != "get_frame"}
+    all_specs_map: dict[str, ToolSpec] = {s.name: s for s in all_specs}
+    allowed_map: dict[str, ToolSpec] = {
+        s.name: s for s in all_specs if s.name not in {"get_frame", "verify_zone", "verify_stack"}
+    }
     _emit(
         {
             "run_id": run_id,
             "event_type": "tool_catalog",
             "step": 0,
-            "catalog": {"motion": sorted(allowed_map.keys()), "observation": ["observe", "get_frame"], "verification": []},
+            "catalog": {
+                "motion": sorted(allowed_map.keys()),
+                "observation": ["observe", "get_frame"],
+                "verification": sorted(n for n in all_specs_map if n.startswith("verify_")),
+            },
         }
     )
 
@@ -624,7 +777,7 @@ def run_open_tool_loop(
             verified_ok, ver_reason, ver_info = _verify_open_tool_finish(
                 instruction=instruction,
                 plugin=plugin,
-                allowed_map=allowed_map,
+                allowed_map=all_specs_map,
                 actions_executed=actions_executed,
                 fresh_obs=fresh_obs,
             )
