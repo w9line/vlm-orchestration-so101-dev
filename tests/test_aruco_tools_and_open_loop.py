@@ -610,6 +610,56 @@ def test_open_tool_loop_verifies_stack_and_rejects_wrong_support() -> None:
     assert res_wrong.final_verify["source"] == "verify_stack"
 
 
+def test_open_tool_loop_vlm_goal_parse_handles_freeform_phrasing_and_implicit_negation() -> None:
+    # 1) Freeform phrasing with typo/slang not matched by regex -> VLM goal_parse extracts stack(red on blue) -> independent verify_stack confirms
+    plugin = _FakeArucoPlugin()
+    replies = iter(
+        [
+            {"kind": "stack", "object_id": "red", "destination": None, "support_id": "blue", "reason": "build tower"},
+            {"type": "tool_call", "tool": "calibrate", "arguments": {}, "rationale": "cal"},
+            {"type": "tool_call", "tool": "pick", "arguments": {"object_id": "red"}, "rationale": "pick red"},
+            {"type": "tool_call", "tool": "place", "arguments": {"target_id": "blue"}, "rationale": "stack"},
+            {"type": "finish", "success": True, "reason": "goal_satisfied", "summary": "done"},
+        ]
+    )
+    events: list[dict[str, Any]] = []
+    client = OpenToolVLMClient(
+        VLMConfig(base_url="https://example.test/v1", model="test-vlm", api_key="sk-test", frame_mode="none"),
+        transport=lambda *_a: _resp(next(replies)),
+    )
+    res = run_open_tool_loop(
+        instruction="Сделай башенку: алый кубик сверху морского",
+        client=client,
+        plugin=plugin,
+        limits=OpenToolLimits(max_actions=8, max_pick_attempts=3, timeout_s=30.0),
+        on_event=events.append,
+    )
+    assert res.success is True
+    assert res.reason == "goal_satisfied"
+    assert res.final_verify["goal_satisfied"] is True
+    assert res.final_verify["source"] == "verify_stack"
+    assert res.final_verify["verified_object"] == "red"
+    assert res.final_verify["verified_support"] == "blue"
+    assert any(e.get("event_type") == "role_decision" and e.get("role") == "goal_parse" for e in events)
+
+    # 2) Implicit negation missed by regex -> VLM goal_parse returns kind='negated' -> 0 motions
+    plugin_neg = _FakeArucoPlugin()
+    client_neg = OpenToolVLMClient(
+        VLMConfig(base_url="https://example.test/v1", model="test-vlm", api_key="sk-test", frame_mode="none"),
+        transport=lambda *_a: _resp({"kind": "negated", "object_id": None, "destination": None, "support_id": None, "reason": "leave cubes alone"}),
+    )
+    res_neg = run_open_tool_loop(
+        instruction="Оставь все кубики в покое",
+        client=client_neg,
+        plugin=plugin_neg,
+        limits=OpenToolLimits(max_actions=8, max_pick_attempts=3, timeout_s=30.0),
+    )
+    assert res_neg.success is False
+    assert res_neg.reason == "negated_instruction"
+    assert res_neg.steps_executed == 0
+    assert res_neg.final_verify["goal_satisfied"] is False
+
+
 def test_open_tool_loop_enforces_pick_budget() -> None:
     plugin = _FakeArucoPlugin(fail_picks={1, 2, 3})
 

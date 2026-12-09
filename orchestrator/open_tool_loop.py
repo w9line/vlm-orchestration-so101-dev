@@ -44,6 +44,48 @@ OPEN_TOOL_SYSTEM_PROMPT = (
     "- Return `finish` with `success: true` ONLY after the target action has actually succeeded and been verified (e.g. `place` / `verify_placement`); the orchestrator always runs an independent verification check on fresh state before accepting success. Otherwise return `finish` with `success: false` if infeasible."
 )
 
+GOAL_PARSE_SYSTEM_PROMPT = (
+    "You are a strict goal parser for a tabletop SO-101 robot arm.\n"
+    "Available cubes: red, green, blue, yellow.\n"
+    "Available verifiable goals:\n"
+    "- box: put a cube into the green box/bin/container\n"
+    "- zone: move/place a cube into table zone left, center, or right\n"
+    "- stack: place one cube (object_id) on top of another cube (support_id)\n"
+    "- negated: instruction forbids or negates moving/touching cubes (e.g. 'do not touch', 'leave it alone')\n"
+    "- other: free-form motion without one of the above goals (e.g. lift arm, rotate wrist, open gripper)\n"
+    "Return EXACTLY ONE JSON object with NO extra text:\n"
+    '{"kind":"box"|"zone"|"stack"|"negated"|"other","object_id":"red"|"green"|"blue"|"yellow"|null,"destination":"box"|"left"|"center"|"right"|null,"support_id":"red"|"green"|"blue"|"yellow"|null,"reason":"<short reason>"}'
+)
+
+_CUBE_IDS = frozenset({"red", "green", "blue", "yellow"})
+_ZONE_IDS = frozenset({"left", "center", "right"})
+
+
+def _parse_goal_json(raw: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError("Goal parse output must be a JSON object")
+    kind = raw.get("kind")
+    if kind not in {"box", "zone", "stack", "negated", "other"}:
+        raise ValueError(f"Unsupported goal kind: {kind!r}")
+    obj = raw.get("object_id")
+    dest = raw.get("destination")
+    sup = raw.get("support_id")
+    reason = str(raw.get("reason") or "").strip()[:160]
+    if obj is not None and obj not in _CUBE_IDS:
+        obj = None
+    if dest is not None and dest not in (_ZONE_IDS | {"box"}):
+        dest = None
+    if sup is not None and sup not in _CUBE_IDS:
+        sup = None
+    if kind == "box" and obj is not None:
+        dest = "box"
+        sup = None
+    elif kind == "zone" and (obj is None or dest not in _ZONE_IDS):
+        kind = "other"
+    elif kind == "stack" and (obj is None or sup is None or obj == sup):
+        kind = "other"
+    return {"kind": kind, "object_id": obj, "destination": dest, "support_id": sup, "reason": reason}
+
 _BOX_COLOR_PHRASE_RE = re.compile(
     r"\b(?:зел[её]н[а-я]*|green)\s+(?:коробк[а-я]*|контейнер[а-я]*|корзин[а-я]*|ящик[а-я]*|box|bin|container)\b",
     flags=re.IGNORECASE,
@@ -131,9 +173,10 @@ def _verify_open_tool_finish(
     allowed_map: dict[str, ToolSpec],
     actions_executed: int,
     fresh_obs: dict[str, Any] | None,
+    goal_override: tuple[str | None, str | None] | None = None,
 ) -> tuple[bool, str, dict[str, Any]]:
     """Independently verify a model's `finish(success=true)` claim on fresh simulator state."""
-    expected_obj, expected_dest = extract_aruco_goal(instruction)
+    expected_obj, expected_dest = goal_override if goal_override is not None else extract_aruco_goal(instruction)
     if actions_executed <= 0:
         return (
             False,
@@ -506,6 +549,72 @@ class OpenToolVLMClient:
 
         raise ValueError(str(last_exc or "invalid_vlm_output"))
 
+    def parse_goal(
+        self,
+        *,
+        instruction: str,
+        remaining_timeout_s: float,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Parse arbitrary RU/EN user phrasing into a structured verifiable goal via text-only VLM call."""
+        url = f"{self.config.base_url.rstrip('/')}/chat/completions"
+        if remaining_timeout_s <= 0:
+            raise PlannerTransportError("timeout_exceeded", "episode deadline exceeded before goal_parse call")
+        req_timeout = max(0.001, min(self.config.timeout_s, remaining_timeout_s))
+        body = {
+            "model": self.config.model,
+            "temperature": 0.0,
+            "max_tokens": 160,
+            "messages": [
+                {"role": "system", "content": GOAL_PARSE_SYSTEM_PROMPT},
+                {"role": "user", "content": json.dumps({"instruction": instruction}, ensure_ascii=False)},
+            ],
+        }
+        t0 = time.monotonic()
+        entry: dict[str, Any] = {
+            "role": "goal_parse",
+            "model": self.config.model,
+            "attempt": 1,
+            "is_repair": False,
+            "frame_attached": False,
+            "status": "pending",
+            "usage": None,
+        }
+        self.call_history.append(entry)
+        try:
+            raw = self._transport(url, body, self._headers(), req_timeout)
+        except Exception as exc:  # noqa: BLE001
+            entry["status"] = "transport_error"
+            entry["latency_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
+            raise PlannerTransportError("vlm_transport_error", describe_transport_error(exc)) from exc
+
+        latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        entry["latency_ms"] = latency_ms
+        usage = raw.get("usage") if isinstance(raw, dict) else None
+        if isinstance(usage, dict):
+            entry["usage"] = dict(usage)
+        try:
+            choices = raw.get("choices") if isinstance(raw, dict) else None
+            first = choices[0] if isinstance(choices, list) and choices else None
+            msg = first.get("message") if isinstance(first, dict) else None
+            content = msg.get("content") if isinstance(msg, dict) else None
+            if not isinstance(content, str) or not content.strip():
+                raise ValueError("goal_parse response content is empty")
+            parsed = _parse_goal_json(_extract_json_object(content))
+        except (ValueError, json.JSONDecodeError) as exc:
+            entry["status"] = "invalid_output"
+            raise ValueError(str(exc)) from exc
+
+        entry["status"] = "ok"
+        meta = {
+            "model": self.config.model,
+            "attempts_made": 1,
+            "format_repairs": 0,
+            "latency_ms": latency_ms,
+            "usage": entry["usage"],
+            "frame_attached": False,
+        }
+        return parsed, meta
+
 
 def run_open_tool_loop(
     instruction: str,
@@ -679,6 +788,72 @@ def run_open_tool_loop(
             headline_override="Команда отклонена до запуска (отрицание / запрет действия)",
         )
 
+    parsed_goal: tuple[str | None, str | None] = extract_aruco_goal(instruction)
+    if (parsed_goal[0] is None or parsed_goal[1] is None) and hasattr(client, "parse_goal"):
+        rem_gp = limits.timeout_s - (time.monotonic() - start_mono)
+        _phase("role_goal_parse", 0, "Разбор цели команды через VLM (goal_parse)")
+        try:
+            g_obj, g_meta = client.parse_goal(instruction=instruction, remaining_timeout_s=rem_gp)
+            _emit(
+                {
+                    "run_id": run_id,
+                    "event_type": "role_decision",
+                    "step": 0,
+                    "role": "goal_parse",
+                    "model": g_meta["model"],
+                    "latency_ms": g_meta["latency_ms"],
+                    "attempts_made": g_meta["attempts_made"],
+                    "format_repairs": g_meta["format_repairs"],
+                    "frame_attached": False,
+                    "frame_camera": None,
+                    "usage": g_meta["usage"],
+                    "output": g_obj,
+                }
+            )
+            if g_obj["kind"] == "negated":
+                return _finish(
+                    False,
+                    "negated_instruction",
+                    f"VLM goal_parse определил запрет действия ({g_obj.get('reason') or 'negated'}); манипулятор остановлен до движения.",
+                    verify_payload={
+                        "status": "unsatisfied",
+                        "goal_satisfied": False,
+                        "source": "goal_parse",
+                        "detail": "Команда содержит отрицание/запрет действия; движения не выполнялись.",
+                    },
+                    report_status="stopped",
+                    headline_override="Команда отклонена до запуска (отрицание / запрет действия)",
+                )
+            if g_obj["kind"] == "box" and g_obj.get("object_id"):
+                parsed_goal = (str(g_obj["object_id"]), "box")
+            elif g_obj["kind"] == "zone" and g_obj.get("object_id") and g_obj.get("destination"):
+                parsed_goal = (str(g_obj["object_id"]), str(g_obj["destination"]))
+            elif g_obj["kind"] == "stack" and g_obj.get("object_id") and g_obj.get("support_id"):
+                parsed_goal = (str(g_obj["object_id"]), f"stack:{g_obj['support_id']}")
+        except PlannerTransportError as exc:
+            reason_code = "timeout_exceeded" if exc.code == "timeout_exceeded" else "vlm_transport_error"
+            detail = str(exc).strip()[:200]
+            _emit(
+                {
+                    "run_id": run_id,
+                    "event_type": "role_decision",
+                    "step": 0,
+                    "role": "goal_parse",
+                    "status": "failed",
+                    "reason": reason_code,
+                    "model": client.config.model,
+                    "error_code": exc.code,
+                    "error_detail": detail,
+                    "attempts_made": 1,
+                    "format_repairs": 0,
+                    "output": None,
+                }
+            )
+            return _finish(False, reason_code, f"Сбой API/сети на разборе цели: {detail}")
+        except Exception:  # noqa: BLE001
+            # Non-fatal: continue open-tool execution with unverified fallback goal.
+            pass
+
     while True:
         remaining_s = limits.timeout_s - (time.monotonic() - start_mono)
         if remaining_s <= 0:
@@ -784,6 +959,7 @@ def run_open_tool_loop(
                 allowed_map=all_specs_map,
                 actions_executed=actions_executed,
                 fresh_obs=fresh_obs,
+                goal_override=parsed_goal,
             )
             _emit(
                 {

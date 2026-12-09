@@ -848,6 +848,7 @@
         observing: "observe",
         goal_resolved: "observe",
         role_decompose: "observe",
+        role_goal_parse: "observe",
         task_plan_accepted: "observe",
         initial_verify: "initial_verify",
         initial_check: "initial_verify",
@@ -1139,6 +1140,10 @@
           details = `попыток=${ev.attempts_made ?? 1}${repPart}${framePart} · ${ev.latency_ms ?? 0}ms${costPart}`;
           if (ev.error_detail) {
             diagHtml = `<div class="ev-diag"><strong>Причина сбоя API/сети:</strong> ${esc(ev.error_detail)}</div>`;
+          } else if (ev.role === "goal_parse" && ev.output && typeof ev.output === "object") {
+            const g = ev.output;
+            const target = g.kind === "stack" ? `${g.object_id} → на ${g.support_id}` : g.kind === "zone" ? `${g.object_id} → ${g.destination}` : g.kind === "box" ? `${g.object_id} → box` : g.kind;
+            diagHtml = `<div class="ev-diag"><code>goal_parse(${esc(target)})</code>${g.reason ? ` — ${esc(g.reason)}` : ""}</div>`;
           } else if (ev.role === "open_vlm" && ev.output && typeof ev.output === "object") {
             const out = ev.output;
             const summaryLine = out.tool
