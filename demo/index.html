@@ -866,6 +866,7 @@
         goal_resolved: "observe",
         role_decompose: "observe",
         role_goal_parse: "observe",
+        role_task_decompose: "observe",
         task_plan_accepted: "observe",
         initial_verify: "initial_verify",
         initial_check: "initial_verify",
@@ -1098,9 +1099,18 @@
         }
         container.innerHTML = steps
           .map((s, idx) => {
-            const argsStr = JSON.stringify(s.arguments || {});
+            const stStatus = s.arguments && typeof s.arguments.status === "string" ? s.arguments.status : null;
+            const icon =
+              stStatus === "completed" ? "✓" :
+              stStatus === "running" ? "→" :
+              stStatus === "failed" ? "✗" :
+              stStatus === "pending" ? "•" :
+              (idx === 0 ? "→" : "•");
+            const label = stStatus
+              ? `${icon} ${esc(s.action)} [${esc(stStatus)}]`
+              : `${icon} ${esc(s.action)}(${esc(JSON.stringify(s.arguments || {}))})`;
             return `<div class="plan-step">
-              <span>${idx === 0 ? "→" : "•"} ${esc(s.action)}(${esc(argsStr)})</span>
+              <span>${label}</span>
               <span class="muted">${esc(s.rationale || "")}</span>
             </div>`;
           })
@@ -1157,6 +1167,12 @@
           details = `попыток=${ev.attempts_made ?? 1}${repPart}${framePart} · ${ev.latency_ms ?? 0}ms${costPart}`;
           if (ev.error_detail) {
             diagHtml = `<div class="ev-diag"><strong>Причина сбоя API/сети:</strong> ${esc(ev.error_detail)}</div>`;
+          } else if (ev.role === "task_decompose" && ev.output && typeof ev.output === "object") {
+            const d = ev.output;
+            const subs = Array.isArray(d.subtasks)
+              ? d.subtasks.map((s) => `${s.subtask_id}:${s.object_id}→${s.kind === "stack" ? `на ${s.support_id}` : s.destination}`).join(" ; ")
+              : "";
+            diagHtml = `<div class="ev-diag"><code>task_decompose(${esc(d.status)}${subs ? `: ${esc(subs)}` : ""})</code>${d.reason ? ` — ${esc(d.reason)}` : ""}</div>`;
           } else if (ev.role === "goal_parse" && ev.output && typeof ev.output === "object") {
             const g = ev.output;
             const target = g.kind === "stack" ? `${g.object_id} → на ${g.support_id}` : g.kind === "zone" ? `${g.object_id} → ${g.destination}` : g.kind === "box" ? `${g.object_id} → box` : g.kind;

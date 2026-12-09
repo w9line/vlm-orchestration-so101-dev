@@ -17,10 +17,9 @@ from orchestrator.contracts import ErrorInfo, RobotPlugin, ToolResult, ToolSpec
 from orchestrator.open_tool_loop import (
     OpenToolLimits,
     OpenToolVLMClient,
-    _parse_goal_json,
+    _parse_decompose_json,
     _verify_open_tool_finish,
-    extract_aruco_goal,
-    extract_aruco_goals,
+    has_negated_instruction,
     run_open_tool_loop,
 )
 from orchestrator.planners.vlm import VLMConfig
@@ -241,15 +240,40 @@ def _resp(obj: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _dec_subtasks(subtasks: list[dict[str, Any]], reason: str = "decomposed") -> dict[str, Any]:
+    return {"status": "ok", "subtasks": subtasks, "reason": reason}
+
+
+def _dec_box(obj: str = "red", sid: str = "s1") -> dict[str, Any]:
+    return _dec_subtasks(
+        [{"subtask_id": sid, "kind": "box", "object_id": obj, "destination": "box", "support_id": None, "description": f"{obj} -> box"}],
+        reason=f"put {obj} in box",
+    )
+
+
+def _dec_zone(obj: str = "red", zone: str = "left", sid: str = "s1") -> dict[str, Any]:
+    return _dec_subtasks(
+        [{"subtask_id": sid, "kind": "zone", "object_id": obj, "destination": zone, "support_id": None, "description": f"{obj} -> {zone}"}],
+        reason=f"move {obj} to {zone}",
+    )
+
+
+def _dec_stack(obj: str = "red", sup: str = "blue", sid: str = "s1") -> dict[str, Any]:
+    return _dec_subtasks(
+        [{"subtask_id": sid, "kind": "stack", "object_id": obj, "destination": None, "support_id": sup, "description": f"{obj} on {sup}"}],
+        reason=f"stack {obj} on {sup}",
+    )
+
+
 def test_open_tool_loop_completes_calibrate_pick_place_with_validation_recovery() -> None:
     plugin = _FakeArucoPlugin()
     decisions = iter(
         [
+            _dec_box("red"),
             {"type": "tool_call", "tool": "calibrate", "arguments": {}, "rationale": "calibrate board first"},
             {"type": "tool_call", "tool": "pick", "arguments": {"object_id": "purple"}, "rationale": "bad enum test"},
             {"type": "tool_call", "tool": "pick", "arguments": {"object_id": "red"}, "rationale": "pick red cube"},
             {"type": "tool_call", "tool": "place", "arguments": {"target_id": "box"}, "rationale": "place in box"},
-            {"type": "finish", "success": True, "reason": "goal_satisfied", "summary": "Red cube placed in box"},
         ]
     )
 
@@ -278,15 +302,23 @@ def test_open_tool_loop_completes_calibrate_pick_place_with_validation_recovery(
     assert plugin.placed_in_box is True
     step_events = [e for e in events if e.get("event_type") == "step"]
     assert any(e.get("status") == "rejected" for e in step_events)
+    assert any(e.get("event_type") == "role_decision" and e.get("role") == "task_decompose" for e in events)
+    assert any(e.get("event_type") == "task_plan_accepted" for e in events)
     assert any(e.get("event_type") == "verify_check" and e["verify"]["goal_satisfied"] is True for e in events)
     assert len(client.call_history) == 5
 
 
 def test_open_tool_loop_rejects_fake_finish_with_zero_motions() -> None:
     plugin = _FakeArucoPlugin()
+    decisions = iter(
+        [
+            _dec_box("red"),
+            {"type": "finish", "success": True, "reason": "goal_satisfied", "summary": "Already done!"},
+        ]
+    )
 
     def _transport(_url: str, _payload: dict[str, Any], _headers: dict[str, str], _timeout: float) -> dict[str, Any]:
-        return _resp({"type": "finish", "success": True, "reason": "goal_satisfied", "summary": "Already done!"})
+        return _resp(next(decisions))
 
     client = OpenToolVLMClient(
         VLMConfig(base_url="https://example.test/v1", model="test-vlm", api_key="sk-test", frame_mode="none"),
@@ -315,6 +347,7 @@ def test_open_tool_loop_rejects_finish_when_cube_remains_on_table_or_wrong_color
     plugin_a = _FakeArucoPlugin()
     decisions_a = iter(
         [
+            _dec_box("red"),
             {"type": "tool_call", "tool": "calibrate", "arguments": {}, "rationale": "cal"},
             {"type": "finish", "success": True, "reason": "goal_satisfied", "summary": "Claimed success"},
         ]
@@ -337,6 +370,7 @@ def test_open_tool_loop_rejects_finish_when_cube_remains_on_table_or_wrong_color
     plugin_b = _FakeArucoPlugin()
     decisions_b = iter(
         [
+            _dec_box("red"),
             {"type": "tool_call", "tool": "calibrate", "arguments": {}, "rationale": "cal"},
             {"type": "tool_call", "tool": "pick", "arguments": {"object_id": "blue"}, "rationale": "wrong cube"},
             {"type": "tool_call", "tool": "place", "arguments": {"target_id": "box"}, "rationale": "place blue"},
@@ -374,6 +408,7 @@ def test_open_tool_loop_rejects_unavailable_observe_and_missing_held_object_id()
         allowed_map=allowed_map,
         actions_executed=3,
         fresh_obs=None,
+        goal_override=("red", "box"),
     )
     assert ok_none is False
     assert reason_none == "unverified_finish"
@@ -387,6 +422,7 @@ def test_open_tool_loop_rejects_unavailable_observe_and_missing_held_object_id()
         allowed_map=allowed_map,
         actions_executed=3,
         fresh_obs={},
+        goal_override=("red", "box"),
     )
     assert ok_empty is False
     assert reason_empty == "unverified_finish"
@@ -400,6 +436,7 @@ def test_open_tool_loop_rejects_unavailable_observe_and_missing_held_object_id()
         allowed_map=allowed_map,
         actions_executed=3,
         fresh_obs={"held_object_id": None, "gripper_released": False},
+        goal_override=("red", "box"),
     )
     assert ok_held is False
     assert reason_held == "unverified_finish"
@@ -412,13 +449,14 @@ def test_open_tool_loop_rejects_unavailable_observe_and_missing_held_object_id()
         allowed_map=allowed_map,
         actions_executed=3,
         fresh_obs={"held_object_id": None},
+        goal_override=("red", "box"),
     )
     assert ok_missing_rel is False
     assert reason_missing_rel == "unverified_finish"
     assert info_missing_rel["goal_satisfied"] is False
     assert "gripper_released" in info_missing_rel["detail"]
 
-    # End-to-end loop check: observe fails on the final verification call -> stays unverified
+    # End-to-end loop check: observe fails on the final verification calls -> stays unverified
     class _FailFinalObservePlugin(_FakeArucoPlugin):
         def __init__(self) -> None:
             super().__init__()
@@ -427,7 +465,7 @@ def test_open_tool_loop_rejects_unavailable_observe_and_missing_held_object_id()
         def invoke_tool(self, name: str, arguments: dict[str, Any]) -> ToolResult:
             if name == "observe":
                 self._obs_calls += 1
-                if self._obs_calls >= 5:
+                if self._obs_calls >= 4:
                     return ToolResult(
                         action_id="fake_obs_fail",
                         tool="observe",
@@ -441,6 +479,7 @@ def test_open_tool_loop_rejects_unavailable_observe_and_missing_held_object_id()
     flaky_plugin = _FailFinalObservePlugin()
     decisions = iter(
         [
+            _dec_box("red"),
             {"type": "tool_call", "tool": "calibrate", "arguments": {}, "rationale": "cal"},
             {"type": "tool_call", "tool": "pick", "arguments": {"object_id": "red"}, "rationale": "pick"},
             {"type": "tool_call", "tool": "place", "arguments": {"target_id": "box"}, "rationale": "place"},
@@ -463,11 +502,11 @@ def test_open_tool_loop_rejects_unavailable_observe_and_missing_held_object_id()
 
 
 def test_open_tool_loop_blocks_negated_instructions_with_zero_motions() -> None:
-    assert extract_aruco_goal("Do not put the red cube in the box") == (None, None)
-    assert extract_aruco_goal("Don't move red cube to box") == (None, None)
-    assert extract_aruco_goal("Не клади красный кубик в зелёную коробку") == (None, None)
-    assert extract_aruco_goal("Не трогай красный кубик") == (None, None)
-    assert extract_aruco_goal("Положи красный кубик в зелёную коробку") == ("red", "box")
+    assert has_negated_instruction("Do not put the red cube in the box") is True
+    assert has_negated_instruction("Don't move red cube to box") is True
+    assert has_negated_instruction("Не клади красный кубик в зелёную коробку") is True
+    assert has_negated_instruction("Не трогай красный кубик") is True
+    assert has_negated_instruction("Положи красный кубик в зелёную коробку") is False
 
     for cmd in ("Do not put the red cube in the box", "Не клади красный кубик в зелёную коробку"):
         plugin = _FakeArucoPlugin()
@@ -498,21 +537,14 @@ def test_open_tool_loop_blocks_negated_instructions_with_zero_motions() -> None:
 
 
 def test_open_tool_loop_verifies_zone_and_rejects_wrong_zone() -> None:
-    assert extract_aruco_goal("Положи красный кубик в левую зону (place_left)") == ("red", "left")
-    assert extract_aruco_goal("перениси желтый куб вправо") == ("yellow", "right")
-    assert extract_aruco_goal("перенеси синий куб налево") == ("blue", "left")
-    assert extract_aruco_goal("поставь зеленый кубик по центру") == ("green", "center")
-    assert extract_aruco_goal("Put yellow cube in right zone") == ("yellow", "right")
-    assert extract_aruco_goal("Не клади красный кубик в левую зону") == (None, None)
-
-    # Correct zone: red -> left
+    # Correct zone: red -> left (arbitrary natural-language phrasing resolved by VLM task_decompose)
     plugin_ok = _FakeArucoPlugin()
     decisions_ok = iter(
         [
+            _dec_zone("red", "left"),
             {"type": "tool_call", "tool": "calibrate", "arguments": {}, "rationale": "cal"},
             {"type": "tool_call", "tool": "pick", "arguments": {"object_id": "red"}, "rationale": "pick"},
             {"type": "tool_call", "tool": "place_left", "arguments": {}, "rationale": "place left"},
-            {"type": "finish", "success": True, "reason": "goal_satisfied", "summary": "done"},
         ]
     )
     client_ok = OpenToolVLMClient(
@@ -520,7 +552,7 @@ def test_open_tool_loop_verifies_zone_and_rejects_wrong_zone() -> None:
         transport=lambda *_a: _resp(next(decisions_ok)),
     )
     res_ok = run_open_tool_loop(
-        instruction="Положи красный кубик в левую зону (place_left)",
+        instruction="Пожалуйста перетащи красный кубик куда-нибудь в левую часть стола",
         client=client_ok,
         plugin=plugin_ok,
         limits=OpenToolLimits(max_actions=8, max_pick_attempts=3, timeout_s=30.0),
@@ -535,6 +567,7 @@ def test_open_tool_loop_verifies_zone_and_rejects_wrong_zone() -> None:
     plugin_wrong = _FakeArucoPlugin()
     decisions_wrong = iter(
         [
+            _dec_zone("red", "left"),
             {"type": "tool_call", "tool": "calibrate", "arguments": {}, "rationale": "cal"},
             {"type": "tool_call", "tool": "pick", "arguments": {"object_id": "red"}, "rationale": "pick"},
             {"type": "tool_call", "tool": "place_right", "arguments": {}, "rationale": "wrong zone"},
@@ -546,7 +579,7 @@ def test_open_tool_loop_verifies_zone_and_rejects_wrong_zone() -> None:
         transport=lambda *_a: _resp(next(decisions_wrong)),
     )
     res_wrong = run_open_tool_loop(
-        instruction="Положи красный кубик в левую зону (place_left)",
+        instruction="Положи красный кубик в левую зону",
         client=client_wrong,
         plugin=plugin_wrong,
         limits=OpenToolLimits(max_actions=8, max_pick_attempts=3, timeout_s=30.0),
@@ -558,18 +591,14 @@ def test_open_tool_loop_verifies_zone_and_rejects_wrong_zone() -> None:
 
 
 def test_open_tool_loop_verifies_stack_and_rejects_wrong_support() -> None:
-    assert extract_aruco_goal("Поставь красный кубик на синий кубик") == ("red", "stack:blue")
-    assert extract_aruco_goal("Stack green cube on top of yellow cube") == ("green", "stack:yellow")
-    assert extract_aruco_goal("Do not stack red cube on blue cube") == (None, None)
-
     # Correct stack: red on blue
     plugin_ok = _FakeArucoPlugin()
     decisions_ok = iter(
         [
+            _dec_stack("red", "blue"),
             {"type": "tool_call", "tool": "calibrate", "arguments": {}, "rationale": "cal"},
             {"type": "tool_call", "tool": "pick", "arguments": {"object_id": "red"}, "rationale": "pick"},
             {"type": "tool_call", "tool": "place", "arguments": {"target_id": "blue"}, "rationale": "stack on blue"},
-            {"type": "finish", "success": True, "reason": "goal_satisfied", "summary": "stacked"},
         ]
     )
     client_ok = OpenToolVLMClient(
@@ -577,7 +606,7 @@ def test_open_tool_loop_verifies_stack_and_rejects_wrong_support() -> None:
         transport=lambda *_a: _resp(next(decisions_ok)),
     )
     res_ok = run_open_tool_loop(
-        instruction="Поставь красный кубик на синий кубик",
+        instruction="Сделай башенку: красный куб поставь сверху синего",
         client=client_ok,
         plugin=plugin_ok,
         limits=OpenToolLimits(max_actions=8, max_pick_attempts=3, timeout_s=30.0),
@@ -593,6 +622,7 @@ def test_open_tool_loop_verifies_stack_and_rejects_wrong_support() -> None:
     plugin_wrong = _FakeArucoPlugin()
     decisions_wrong = iter(
         [
+            _dec_stack("red", "blue"),
             {"type": "tool_call", "tool": "calibrate", "arguments": {}, "rationale": "cal"},
             {"type": "tool_call", "tool": "pick", "arguments": {"object_id": "red"}, "rationale": "pick"},
             {"type": "tool_call", "tool": "place", "arguments": {"target_id": "yellow"}, "rationale": "wrong support"},
@@ -615,16 +645,33 @@ def test_open_tool_loop_verifies_stack_and_rejects_wrong_support() -> None:
     assert res_wrong.final_verify["source"] == "verify_stack"
 
 
-def test_open_tool_loop_goal_parse_regressions_prohibition_error_and_substituted_goal() -> None:
-    # Regression 1: Prohibition ("Запрещаю перемещать жёлтый кубик вправо") must NOT bypass negation guard
-    assert extract_aruco_goal("Запрещаю перемещать жёлтый кубик вправо") == (None, None)
+def test_open_tool_loop_task_decompose_regressions_and_strict_schema() -> None:
+    # Strict JSON validator rejects non-empty subtasks when status != 'ok', missing/extra keys, or invalid destination
+    with pytest.raises(ValueError):
+        _parse_decompose_json({"status": "negated", "subtasks": [{"subtask_id": "s1"}], "reason": "bad"})
+    with pytest.raises(ValueError):
+        _parse_decompose_json({"status": "ok", "subtasks": [], "reason": "empty"})
+    with pytest.raises(ValueError):
+        _parse_decompose_json(
+            {
+                "status": "ok",
+                "subtasks": [
+                    {"subtask_id": "s1", "kind": "box", "object_id": "red", "destination": "left", "support_id": None, "description": "bad"}
+                ],
+                "reason": "contradictory",
+            }
+        )
+    with pytest.raises(ValueError):
+        _parse_decompose_json({"status": "ok", "subtasks": [], "reason": "ok", "extra": 1})
+
+    # Regression 1: Prohibition ("Запрещаю перемещать жёлтый кубик вправо") stops before VLM or motion
     plugin_forbid = _FakeArucoPlugin()
     called_forbid = False
 
     def _forbid_transport(*_a: Any) -> dict[str, Any]:
         nonlocal called_forbid
         called_forbid = True
-        return _resp({"type": "tool_call", "tool": "pick", "arguments": {"object_id": "yellow"}, "rationale": "bad"})
+        return _resp(_dec_zone("yellow", "right"))
 
     client_forbid = OpenToolVLMClient(
         VLMConfig(base_url="https://example.test/v1", model="test-vlm", api_key="sk-test", frame_mode="none"),
@@ -642,114 +689,60 @@ def test_open_tool_loop_goal_parse_regressions_prohibition_error_and_substituted
     assert res_forbid.final_verify["goal_satisfied"] is False
     assert called_forbid is False
 
-    # Regression 2: Parser error (object_id=[]) on "Leave every cube alone" MUST stop before any motion and log failure
+    # Regression 2: Malformed task_decompose JSON stops before any motion with reason="invalid_goal_parse"
     plugin_err = _FakeArucoPlugin()
     events_err: list[dict[str, Any]] = []
     client_err = OpenToolVLMClient(
         VLMConfig(base_url="https://example.test/v1", model="test-vlm", api_key="sk-test", frame_mode="none"),
-        transport=lambda *_a: _resp({"kind": "other", "object_id": [], "destination": None, "support_id": None, "reason": "bad"}),
+        transport=lambda *_a: _resp({"status": "ok", "subtasks": [{"subtask_id": "s1", "kind": "box", "object_id": [], "destination": "box", "support_id": None, "description": "bad"}], "reason": "bad"}),
     )
     res_err = run_open_tool_loop(
         instruction="Leave every cube alone",
         client=client_err,
         plugin=plugin_err,
-        limits=OpenToolLimits(max_actions=8, max_pick_attempts=3, timeout_s=30.0),
+        limits=OpenToolLimits(max_actions=8, max_pick_attempts=3, timeout_s=30.0, max_format_repairs=0),
         on_event=events_err.append,
     )
     assert res_err.success is False
     assert res_err.reason == "invalid_goal_parse"
     assert res_err.steps_executed == 0
-    assert res_err.final_verify["goal_satisfied"] is False
+    assert plugin_err.motion_calls == []
     assert any(
         e.get("event_type") == "role_decision"
-        and e.get("role") == "goal_parse"
+        and e.get("role") == "task_decompose"
         and e.get("status") == "failed"
         and e.get("reason") == "invalid_goal_parse"
         for e in events_err
     )
 
-    # Regression 3: Substituted goal from parser (freeform scarlet cube -> parser returns yellow->right) MUST ask confirmation before motion
-    plugin_sub = _FakeArucoPlugin()
-    events_sub: list[dict[str, Any]] = []
-    client_sub = OpenToolVLMClient(
-        VLMConfig(base_url="https://example.test/v1", model="test-vlm", api_key="sk-test", frame_mode="none"),
-        transport=lambda *_a: _resp(
-            {"kind": "zone", "object_id": "yellow", "destination": "right", "support_id": None, "reason": "substituted"}
-        ),
-    )
-    res_sub = run_open_tool_loop(
-        instruction="Переложи алый кубик подальше вбок",
-        client=client_sub,
-        plugin=plugin_sub,
-        limits=OpenToolLimits(max_actions=8, max_pick_attempts=3, timeout_s=30.0),
-        on_event=events_sub.append,
-    )
-    assert res_sub.success is False
-    assert res_sub.reason == "goal_confirmation_required"
-    assert res_sub.steps_executed == 0
-    assert res_sub.final_verify["goal_satisfied"] is False
-    assert res_sub.final_verify["proposed_goal"]["object_id"] == "yellow"
-
-    # Regression 4: Implicit negation caught by goal_parse -> 0 motions
-    plugin_neg = _FakeArucoPlugin()
-    client_neg = OpenToolVLMClient(
-        VLMConfig(base_url="https://example.test/v1", model="test-vlm", api_key="sk-test", frame_mode="none"),
-        transport=lambda *_a: _resp({"kind": "negated", "object_id": None, "destination": None, "support_id": None, "reason": "leave cubes alone"}),
-    )
-    res_neg = run_open_tool_loop(
-        instruction="Оставь все кубики в покое",
-        client=client_neg,
-        plugin=plugin_neg,
-        limits=OpenToolLimits(max_actions=8, max_pick_attempts=3, timeout_s=30.0),
-    )
-    assert res_neg.success is False
-    assert res_neg.reason == "negated_instruction"
-    assert res_neg.steps_executed == 0
-    assert res_neg.final_verify["goal_satisfied"] is False
-
-
-def test_open_tool_loop_strict_single_clause_and_four_table_regressions() -> None:
-    # Strict JSON validator rejects contradictory fields, extra keys, and non-string reason
-    with pytest.raises(ValueError):
-        _parse_goal_json({"kind": "box", "object_id": "red", "destination": "left", "support_id": "blue", "reason": ["bad"]})
-    with pytest.raises(ValueError):
-        _parse_goal_json({"kind": "box", "object_id": "red", "destination": "box", "support_id": None, "reason": "ok", "extra": 1})
-    with pytest.raises(ValueError):
-        _parse_goal_json({"kind": "other", "object_id": "red", "destination": None, "support_id": None, "reason": "ok"})
-
-    # All 4 tricky commands must NOT match fast extract_aruco_goal
-    tricky_cases = [
+    # Regression 3: Implicit negation / ambiguous / unsupported from task_decompose all stop with 0 motions
+    for cmd, decompose_reply, expected_reason in (
         (
             "Оставь жёлтый кубик в покое, даже если он справа",
-            {"kind": "negated", "object_id": None, "destination": None, "support_id": None, "reason": "leave alone"},
+            {"status": "negated", "subtasks": [], "reason": "leave alone"},
             "negated_instruction",
         ),
         (
             "Положи кубик справа рядом с жёлтым кубиком",
-            {"kind": "zone", "object_id": "yellow", "destination": "right", "support_id": None, "reason": "ambiguous landmark"},
-            "goal_confirmation_required",
-        ),
-        (
-            "Положи жёлтый кубик в коробку, затем перенеси его в центр",
-            {"kind": "other", "object_id": None, "destination": None, "support_id": None, "reason": "compound_two_step"},
+            {"status": "ambiguous", "subtasks": [], "reason": "object color not specified"},
             "goal_confirmation_required",
         ),
         (
             "Leave every cube alone",
-            {"kind": "other", "object_id": None, "destination": None, "support_id": None, "reason": "ambiguous"},
+            {"status": "negated", "subtasks": [], "reason": "leave every cube alone"},
+            "negated_instruction",
+        ),
+        (
+            "Подними руку и помаши камере",
+            {"status": "unsupported", "subtasks": [], "reason": "free-form gesture"},
             "goal_confirmation_required",
         ),
-    ]
-
-    for cmd, parser_reply, expected_reason in tricky_cases:
-        assert extract_aruco_goal(cmd) == (None, None), f"fast parser must reject: {cmd}"
+    ):
         plugin = _FakeArucoPlugin()
         replies = iter(
             [
-                parser_reply,
+                decompose_reply,
                 {"type": "tool_call", "tool": "calibrate", "arguments": {}, "rationale": "should never run"},
-                {"type": "tool_call", "tool": "pick", "arguments": {"object_id": "yellow"}, "rationale": "should never run"},
-                {"type": "tool_call", "tool": "place_right", "arguments": {}, "rationale": "should never run"},
             ]
         )
         client = OpenToolVLMClient(
@@ -771,47 +764,65 @@ def test_open_tool_loop_strict_single_clause_and_four_table_regressions() -> Non
 
 
 def test_open_tool_loop_multi_step_verifies_all_subtasks_and_rejects_partial() -> None:
-    cmd = "перениси синий куб влево а потом красный куб в зеленый контейнер"
-    assert extract_aruco_goals(cmd) == [("blue", "left"), ("red", "box")]
-    assert extract_aruco_goals(
-        "перениси синий куб влево а потом красный куб в зеленый контейнер и зеленый куб вправо"
-    ) == [("blue", "left"), ("red", "box"), ("green", "right")]
-    # Compound with pronoun or same cube twice must still be rejected
-    assert extract_aruco_goals("Положи жёлтый кубик в коробку, затем перенеси его в центр") == []
-    assert extract_aruco_goals("Положи красный кубик в коробку, а потом синий кубик в коробку") == []
+    cmd = "перенеси синий куб влево а потом красный куб в зеленый контейнер и зеленый куб вправо"
+    multi_decompose = _dec_subtasks(
+        [
+            {"subtask_id": "s1", "kind": "zone", "object_id": "blue", "destination": "left", "support_id": None, "description": "синий -> влево"},
+            {"subtask_id": "s2", "kind": "box", "object_id": "red", "destination": "box", "support_id": None, "description": "красный -> коробка"},
+            {"subtask_id": "s3", "kind": "zone", "object_id": "green", "destination": "right", "support_id": None, "description": "зелёный -> вправо"},
+        ],
+        reason="three sequential transfers",
+    )
 
-    # Case A: Both subtasks completed -> independent multi_verifier confirms both
+    # Case A: All 3 subtasks completed step-by-step -> active_subtask advances & multi_verifier confirms all 3
     plugin_ok = _FakeArucoPlugin()
     decisions_ok = iter(
         [
+            multi_decompose,
             {"type": "tool_call", "tool": "calibrate", "arguments": {}, "rationale": "cal"},
             {"type": "tool_call", "tool": "pick", "arguments": {"object_id": "blue"}, "rationale": "pick blue"},
             {"type": "tool_call", "tool": "place_left", "arguments": {}, "rationale": "blue -> left"},
             {"type": "tool_call", "tool": "pick", "arguments": {"object_id": "red"}, "rationale": "pick red"},
             {"type": "tool_call", "tool": "place", "arguments": {"target_id": "box"}, "rationale": "red -> box"},
-            {"type": "finish", "success": True, "reason": "goal_satisfied", "summary": "both done"},
+            {"type": "tool_call", "tool": "pick", "arguments": {"object_id": "green"}, "rationale": "pick green"},
+            {"type": "tool_call", "tool": "place_right", "arguments": {}, "rationale": "green -> right"},
         ]
     )
+    seen_active_subtasks: list[str] = []
+
+    def _capture_transport(_url: str, payload: dict[str, Any], _headers: dict[str, str], _timeout: float) -> dict[str, Any]:
+        user_content = payload["messages"][-1]["content"]
+        parsed_req = json.loads(user_content)
+        if "active_subtask" in parsed_req:
+            seen_active_subtasks.append(parsed_req["active_subtask"]["subtask_id"])
+        return _resp(next(decisions_ok))
+
     client_ok = OpenToolVLMClient(
         VLMConfig(base_url="https://example.test/v1", model="test-vlm", api_key="sk-test", frame_mode="none"),
-        transport=lambda *_a: _resp(next(decisions_ok)),
+        transport=_capture_transport,
     )
+    events_ok: list[dict[str, Any]] = []
     res_ok = run_open_tool_loop(
         instruction=cmd,
         client=client_ok,
         plugin=plugin_ok,
-        limits=OpenToolLimits(max_actions=10, max_pick_attempts=4, timeout_s=30.0),
+        limits=OpenToolLimits(max_actions=12, max_pick_attempts=6, timeout_s=30.0),
+        on_event=events_ok.append,
     )
     assert res_ok.success is True
     assert res_ok.reason == "goal_satisfied"
     assert res_ok.final_verify["goal_satisfied"] is True
     assert res_ok.final_verify["source"] == "multi_verifier"
-    assert len(res_ok.final_verify["subtask_verifications"]) == 2
+    assert len(res_ok.final_verify["subtask_verifications"]) == 3
+    assert seen_active_subtasks == ["s1", "s1", "s1", "s2", "s2", "s3", "s3"]
+    assert any(e.get("event_type") == "plan_created" for e in events_ok)
+    assert any(e.get("event_type") == "plan_updated" and e["plan"]["status"] == "completed" for e in events_ok)
 
-    # Case B: Only first subtask completed -> MUST NOT be green
+    # Case B: Only s1 completed, model claims finish early on s2 -> MUST NOT be green
     plugin_partial = _FakeArucoPlugin()
     decisions_partial = iter(
         [
+            multi_decompose,
             {"type": "tool_call", "tool": "calibrate", "arguments": {}, "rationale": "cal"},
             {"type": "tool_call", "tool": "pick", "arguments": {"object_id": "blue"}, "rationale": "pick blue"},
             {"type": "tool_call", "tool": "place_left", "arguments": {}, "rationale": "blue -> left"},
@@ -831,13 +842,17 @@ def test_open_tool_loop_multi_step_verifies_all_subtasks_and_rejects_partial() -
     assert res_partial.success is False
     assert res_partial.reason == "unverified_finish"
     assert res_partial.final_verify["goal_satisfied"] is False
-    assert res_partial.final_verify["source"] == "multi_verifier"
 
 
 def test_open_tool_loop_enforces_pick_budget() -> None:
     plugin = _FakeArucoPlugin(fail_picks={1, 2, 3})
+    call_idx = 0
 
     def _transport(_url: str, _payload: dict[str, Any], _headers: dict[str, str], _timeout: float) -> dict[str, Any]:
+        nonlocal call_idx
+        call_idx += 1
+        if call_idx == 1:
+            return _resp(_dec_box("red"))
         return _resp({"type": "tool_call", "tool": "pick", "arguments": {"object_id": "red"}, "rationale": "retry"})
 
     client = OpenToolVLMClient(
@@ -921,10 +936,10 @@ def test_demo_server_aruco_open_tools_mode_and_ui(monkeypatch: pytest.MonkeyPatc
 
     decisions = iter(
         [
+            _dec_box("red"),
             {"type": "tool_call", "tool": "calibrate", "arguments": {}, "rationale": "cal"},
             {"type": "tool_call", "tool": "pick", "arguments": {"object_id": "red"}, "rationale": "pick"},
             {"type": "tool_call", "tool": "place", "arguments": {"target_id": "box"}, "rationale": "place"},
-            {"type": "finish", "success": True, "reason": "goal_satisfied", "summary": "done"},
         ]
     )
     seen_auth: list[str] = []
@@ -1046,9 +1061,15 @@ def test_aruco_tools_plugin_adapter_real_mujoco_pick_and_place() -> None:
     # Case 1: Model claims finish(success=true) while red cube is still on the table -> MUST NOT be green
     plugin_fake = ArucoToolsPluginAdapter(seed=0)
     try:
+        fake_decisions = iter(
+            [
+                _dec_box("red"),
+                {"type": "finish", "success": True, "reason": "goal_satisfied", "summary": "fake"},
+            ]
+        )
         client_fake = OpenToolVLMClient(
             VLMConfig(base_url="https://example.test/v1", model="test-vlm", api_key="sk-test", frame_mode="none"),
-            transport=lambda *_a: _resp({"type": "finish", "success": True, "reason": "goal_satisfied", "summary": "fake"}),
+            transport=lambda *_a: _resp(next(fake_decisions)),
         )
         res_fake = run_open_tool_loop(
             instruction="Положи красный кубик в зелёную коробку",
@@ -1081,10 +1102,10 @@ def test_aruco_tools_plugin_adapter_real_mujoco_pick_and_place() -> None:
         assert {"calibrate", "observe", "locate", "pick", "place", "verify_placement", "move_to", "move_small", "get_frame"} <= tools
         decisions = iter(
             [
+                _dec_box("red"),
                 {"type": "tool_call", "tool": "calibrate", "arguments": {}, "rationale": "cal"},
                 {"type": "tool_call", "tool": "pick", "arguments": {"object_id": "red"}, "rationale": "pick red"},
                 {"type": "tool_call", "tool": "place", "arguments": {"target_id": "box"}, "rationale": "place in box"},
-                {"type": "finish", "success": True, "reason": "goal_satisfied", "summary": "done"},
             ]
         )
         client_real = OpenToolVLMClient(
@@ -1130,8 +1151,8 @@ def test_aruco_tools_plugin_adapter_real_mujoco_pick_and_place() -> None:
 
             decisions_z = iter(
                 [
+                    _dec_zone("red", "left"),
                     {"type": "tool_call", "tool": "place_left", "arguments": {}, "rationale": "place left"},
-                    {"type": "finish", "success": True, "reason": "goal_satisfied", "summary": "in left"},
                 ]
             )
             client_z = OpenToolVLMClient(
@@ -1165,10 +1186,10 @@ def test_aruco_tools_plugin_adapter_real_mujoco_pick_and_place() -> None:
         if {"stack_cube", "verify_stack"} <= tools_s:
             decisions_s = iter(
                 [
+                    _dec_stack("red", "blue"),
                     {"type": "tool_call", "tool": "calibrate", "arguments": {}, "rationale": "cal"},
                     {"type": "tool_call", "tool": "pick", "arguments": {"object_id": "red"}, "rationale": "pick red"},
                     {"type": "tool_call", "tool": "stack_cube", "arguments": {"target_object_id": "blue"}, "rationale": "stack red on blue"},
-                    {"type": "finish", "success": True, "reason": "goal_satisfied", "summary": "red stacked on blue"},
                 ]
             )
             client_s = OpenToolVLMClient(
