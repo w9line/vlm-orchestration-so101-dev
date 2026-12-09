@@ -152,8 +152,20 @@ _BOX_FULLMATCH_RE = re.compile(
     r"(?:коробк[а-я]*|контейнер[а-я]*|корзин[а-я]*|ящик[а-я]*|box|bin|container)$",
     flags=re.IGNORECASE,
 )
+_BOX_NOVERB_RE = re.compile(
+    rf"^(?:{_SINGLE_VERB}\s+)?(?:the\s+)?(?P<obj>{_COLOR_GROUP}){_CUBE_NOUN}\s+"
+    r"(?:в|во|in|into|to)\s+(?:the\s+)?(?:(?:зел[её]н[а-я]*|green)\s+)?"
+    r"(?:коробк[а-я]*|контейнер[а-я]*|корзин[а-я]*|ящик[а-я]*|box|bin|container)$",
+    flags=re.IGNORECASE,
+)
 _ZONE_FULLMATCH_RE = re.compile(
     rf"^{_SINGLE_VERB}\s+(?:the\s+)?(?P<obj>{_COLOR_GROUP}){_CUBE_NOUN}\s+"
+    rf"(?:(?:в|во|на|по|to|in|into)\s+)?(?:the\s+)?(?P<zone>{_ZONE_GROUP})"
+    r"(?:\s+(?:зон[а-я]*|сторон[а-я]*|област[а-я]*|zone|side|area))?$",
+    flags=re.IGNORECASE,
+)
+_ZONE_NOVERB_RE = re.compile(
+    rf"^(?:{_SINGLE_VERB}\s+)?(?:the\s+)?(?P<obj>{_COLOR_GROUP}){_CUBE_NOUN}\s+"
     rf"(?:(?:в|во|на|по|to|in|into)\s+)?(?:the\s+)?(?P<zone>{_ZONE_GROUP})"
     r"(?:\s+(?:зон[а-я]*|сторон[а-я]*|област[а-я]*|zone|side|area))?$",
     flags=re.IGNORECASE,
@@ -162,6 +174,18 @@ _STACK_FULLMATCH_RE = re.compile(
     rf"^{_SINGLE_VERB}\s+(?:the\s+)?(?P<upper>{_COLOR_GROUP}){_CUBE_NOUN}\s+"
     r"(?:на|поверх|сверху(?:\s+на)?|on(?:\s+top\s+of)?|onto|over)\s+"
     rf"(?:the\s+)?(?P<support>{_COLOR_GROUP}){_CUBE_NOUN}$",
+    flags=re.IGNORECASE,
+)
+_STACK_NOVERB_RE = re.compile(
+    rf"^(?:{_SINGLE_VERB}\s+)?(?:the\s+)?(?P<upper>{_COLOR_GROUP}){_CUBE_NOUN}\s+"
+    r"(?:на|поверх|сверху(?:\s+на)?|on(?:\s+top\s+of)?|onto|over)\s+"
+    rf"(?:the\s+)?(?P<support>{_COLOR_GROUP}){_CUBE_NOUN}$",
+    flags=re.IGNORECASE,
+)
+_SEQUENCE_SPLIT_RE = re.compile(
+    r"\s*(?:,\s*(?:а\s+потом|и\s+потом|а\s+затем|и\s+затем|потом|затем|после\s+этого|then|and\s+then)"
+    r"|;\s*"
+    r"|\b(?:а\s+потом|и\s+потом|а\s+затем|и\s+затем|после\s+этого|and\s+then)\b)\s*",
     flags=re.IGNORECASE,
 )
 
@@ -185,22 +209,22 @@ def has_negated_instruction(instruction: str) -> bool:
     return bool(_NEGATION_RE.search(str(instruction or "").strip()))
 
 
-def extract_aruco_goal(instruction: str) -> tuple[str | None, str | None]:
-    """Strictly fullmatch a single-clause positive box, zone, or stack instruction."""
-    raw = str(instruction or "").strip()
-    if not raw or has_negated_instruction(raw):
-        return None, None
-    normalized = _TRAILING_TOOL_HINT_RE.sub("", raw)
+def _extract_single_goal(clause: str, *, allow_omitted_verb: bool = False) -> tuple[str | None, str | None]:
+    normalized = _TRAILING_TOOL_HINT_RE.sub("", str(clause or "").strip())
     normalized = re.sub(r"\s+", " ", normalized).strip().rstrip(".!")
-    if not normalized:
+    if not normalized or has_negated_instruction(normalized):
         return None, None
 
-    m_box = _BOX_FULLMATCH_RE.fullmatch(normalized)
+    box_re = _BOX_NOVERB_RE if allow_omitted_verb else _BOX_FULLMATCH_RE
+    stack_re = _STACK_NOVERB_RE if allow_omitted_verb else _STACK_FULLMATCH_RE
+    zone_re = _ZONE_NOVERB_RE if allow_omitted_verb else _ZONE_FULLMATCH_RE
+
+    m_box = box_re.fullmatch(normalized)
     if m_box:
         obj = _canonical_color(m_box.group("obj"))
         return (obj, "box") if obj is not None else (None, None)
 
-    m_stack = _STACK_FULLMATCH_RE.fullmatch(normalized)
+    m_stack = stack_re.fullmatch(normalized)
     if m_stack:
         upper = _canonical_color(m_stack.group("upper"))
         support = _canonical_color(m_stack.group("support"))
@@ -208,7 +232,7 @@ def extract_aruco_goal(instruction: str) -> tuple[str | None, str | None]:
             return upper, f"stack:{support}"
         return None, None
 
-    m_zone = _ZONE_FULLMATCH_RE.fullmatch(normalized)
+    m_zone = zone_re.fullmatch(normalized)
     if m_zone:
         obj = _canonical_color(m_zone.group("obj"))
         zone = _canonical_zone(m_zone.group("zone"))
@@ -219,6 +243,45 @@ def extract_aruco_goal(instruction: str) -> tuple[str | None, str | None]:
     return None, None
 
 
+def extract_aruco_goal(instruction: str) -> tuple[str | None, str | None]:
+    """Strictly fullmatch a single-clause positive box, zone, or stack instruction."""
+    raw = str(instruction or "").strip()
+    if not raw or has_negated_instruction(raw):
+        return None, None
+    return _extract_single_goal(raw, allow_omitted_verb=False)
+
+
+def extract_aruco_goals(instruction: str) -> list[tuple[str, str]]:
+    """Extract 1..4 strictly verifiable goals from single-clause or explicit sequential instructions."""
+    raw = str(instruction or "").strip()
+    if not raw or has_negated_instruction(raw):
+        return []
+    single = _extract_single_goal(raw, allow_omitted_verb=False)
+    if single[0] is not None and single[1] is not None:
+        return [(single[0], single[1])]
+
+    clauses = [c.strip() for c in _SEQUENCE_SPLIT_RE.split(raw) if c and c.strip()]
+    if len(clauses) < 2 or len(clauses) > 4:
+        return []
+
+    goals: list[tuple[str, str]] = []
+    seen_objects: set[str] = set()
+    box_count = 0
+    for idx, clause in enumerate(clauses):
+        obj, dest = _extract_single_goal(clause, allow_omitted_verb=(idx > 0))
+        if obj is None or dest is None:
+            return []
+        if obj in seen_objects:
+            return []
+        seen_objects.add(obj)
+        if dest == "box":
+            box_count += 1
+            if box_count > 1:
+                return []
+        goals.append((obj, dest))
+    return goals
+
+
 def _verify_open_tool_finish(
     *,
     instruction: str,
@@ -227,9 +290,73 @@ def _verify_open_tool_finish(
     actions_executed: int,
     fresh_obs: dict[str, Any] | None,
     goal_override: tuple[str | None, str | None] | None = None,
+    goals_override: list[tuple[str, str]] | None = None,
 ) -> tuple[bool, str, dict[str, Any]]:
     """Independently verify a model's `finish(success=true)` claim on fresh simulator state."""
-    expected_obj, expected_dest = goal_override if goal_override is not None else extract_aruco_goal(instruction)
+    if goals_override is not None and len(goals_override) >= 2:
+        if actions_executed < len(goals_override):
+            return (
+                False,
+                "unverified_finish",
+                {
+                    "status": "unverified",
+                    "goal_satisfied": False,
+                    "model_claimed_success": True,
+                    "source": "multi_verifier",
+                    "expected_goals": [{"object": o, "destination": d} for o, d in goals_override],
+                    "detail": f"Выполнено действий ({actions_executed}) меньше числа подзадач ({len(goals_override)}).",
+                },
+            )
+        sub_results: list[dict[str, Any]] = []
+        all_ok = True
+        first_fail_detail = ""
+        for obj_i, dest_i in goals_override:
+            ok_i, _, info_i = _verify_open_tool_finish(
+                instruction=instruction,
+                plugin=plugin,
+                allowed_map=allowed_map,
+                actions_executed=actions_executed,
+                fresh_obs=fresh_obs,
+                goal_override=(obj_i, dest_i),
+            )
+            sub_results.append(info_i)
+            if not ok_i:
+                all_ok = False
+                if not first_fail_detail:
+                    first_fail_detail = f"{obj_i}→{dest_i}: {info_i.get('detail', 'unverified')}"
+        if all_ok:
+            return (
+                True,
+                "goal_satisfied",
+                {
+                    "status": "satisfied",
+                    "goal_satisfied": True,
+                    "model_claimed_success": True,
+                    "source": "multi_verifier",
+                    "expected_goals": [{"object": o, "destination": d} for o, d in goals_override],
+                    "subtask_verifications": sub_results,
+                    "detail": f"Все {len(goals_override)} подзадачи независимо подтверждены.",
+                },
+            )
+        return (
+            False,
+            "unverified_finish",
+            {
+                "status": "unverified",
+                "goal_satisfied": False,
+                "model_claimed_success": True,
+                "source": "multi_verifier",
+                "expected_goals": [{"object": o, "destination": d} for o, d in goals_override],
+                "subtask_verifications": sub_results,
+                "detail": f"Не все подзадачи подтверждены ({first_fail_detail}).",
+            },
+        )
+
+    expected_obj, expected_dest = (
+        goals_override[0]
+        if (goals_override is not None and len(goals_override) == 1)
+        else (goal_override if goal_override is not None else extract_aruco_goal(instruction))
+    )
     if actions_executed <= 0:
         return (
             False,
@@ -841,8 +968,8 @@ def run_open_tool_loop(
             headline_override="Команда отклонена до запуска (отрицание / запрет действия)",
         )
 
-    parsed_goal: tuple[str | None, str | None] = extract_aruco_goal(instruction)
-    if (parsed_goal[0] is None or parsed_goal[1] is None) and hasattr(client, "parse_goal"):
+    parsed_goals: list[tuple[str, str]] = extract_aruco_goals(instruction)
+    if not parsed_goals and hasattr(client, "parse_goal"):
         rem_gp = limits.timeout_s - (time.monotonic() - start_mono)
         _phase("role_goal_parse", 0, "Разбор цели команды через VLM (goal_parse)")
         try:
@@ -1061,7 +1188,7 @@ def run_open_tool_loop(
                 allowed_map=all_specs_map,
                 actions_executed=actions_executed,
                 fresh_obs=fresh_obs,
-                goal_override=parsed_goal,
+                goals_override=parsed_goals if parsed_goals else None,
             )
             _emit(
                 {

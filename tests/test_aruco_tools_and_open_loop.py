@@ -20,6 +20,7 @@ from orchestrator.open_tool_loop import (
     _parse_goal_json,
     _verify_open_tool_finish,
     extract_aruco_goal,
+    extract_aruco_goals,
     run_open_tool_loop,
 )
 from orchestrator.planners.vlm import VLMConfig
@@ -767,6 +768,67 @@ def test_open_tool_loop_strict_single_clause_and_four_table_regressions() -> Non
         assert res.final_verify["goal_satisfied"] is False
         assert res.final_report.status == "stopped"
         assert plugin.motion_calls == [], f"no motion tools may run for: {cmd}"
+
+
+def test_open_tool_loop_multi_step_verifies_all_subtasks_and_rejects_partial() -> None:
+    cmd = "перениси синий куб влево а потом красный куб в зеленый контейнер"
+    assert extract_aruco_goals(cmd) == [("blue", "left"), ("red", "box")]
+    # Compound with pronoun or same cube twice must still be rejected
+    assert extract_aruco_goals("Положи жёлтый кубик в коробку, затем перенеси его в центр") == []
+    assert extract_aruco_goals("Положи красный кубик в коробку, а потом синий кубик в коробку") == []
+
+    # Case A: Both subtasks completed -> independent multi_verifier confirms both
+    plugin_ok = _FakeArucoPlugin()
+    decisions_ok = iter(
+        [
+            {"type": "tool_call", "tool": "calibrate", "arguments": {}, "rationale": "cal"},
+            {"type": "tool_call", "tool": "pick", "arguments": {"object_id": "blue"}, "rationale": "pick blue"},
+            {"type": "tool_call", "tool": "place_left", "arguments": {}, "rationale": "blue -> left"},
+            {"type": "tool_call", "tool": "pick", "arguments": {"object_id": "red"}, "rationale": "pick red"},
+            {"type": "tool_call", "tool": "place", "arguments": {"target_id": "box"}, "rationale": "red -> box"},
+            {"type": "finish", "success": True, "reason": "goal_satisfied", "summary": "both done"},
+        ]
+    )
+    client_ok = OpenToolVLMClient(
+        VLMConfig(base_url="https://example.test/v1", model="test-vlm", api_key="sk-test", frame_mode="none"),
+        transport=lambda *_a: _resp(next(decisions_ok)),
+    )
+    res_ok = run_open_tool_loop(
+        instruction=cmd,
+        client=client_ok,
+        plugin=plugin_ok,
+        limits=OpenToolLimits(max_actions=10, max_pick_attempts=4, timeout_s=30.0),
+    )
+    assert res_ok.success is True
+    assert res_ok.reason == "goal_satisfied"
+    assert res_ok.final_verify["goal_satisfied"] is True
+    assert res_ok.final_verify["source"] == "multi_verifier"
+    assert len(res_ok.final_verify["subtask_verifications"]) == 2
+
+    # Case B: Only first subtask completed -> MUST NOT be green
+    plugin_partial = _FakeArucoPlugin()
+    decisions_partial = iter(
+        [
+            {"type": "tool_call", "tool": "calibrate", "arguments": {}, "rationale": "cal"},
+            {"type": "tool_call", "tool": "pick", "arguments": {"object_id": "blue"}, "rationale": "pick blue"},
+            {"type": "tool_call", "tool": "place_left", "arguments": {}, "rationale": "blue -> left"},
+            {"type": "finish", "success": True, "reason": "goal_satisfied", "summary": "claimed done early"},
+        ]
+    )
+    client_partial = OpenToolVLMClient(
+        VLMConfig(base_url="https://example.test/v1", model="test-vlm", api_key="sk-test", frame_mode="none"),
+        transport=lambda *_a: _resp(next(decisions_partial)),
+    )
+    res_partial = run_open_tool_loop(
+        instruction=cmd,
+        client=client_partial,
+        plugin=plugin_partial,
+        limits=OpenToolLimits(max_actions=10, max_pick_attempts=4, timeout_s=30.0),
+    )
+    assert res_partial.success is False
+    assert res_partial.reason == "unverified_finish"
+    assert res_partial.final_verify["goal_satisfied"] is False
+    assert res_partial.final_verify["source"] == "multi_verifier"
 
 
 def test_open_tool_loop_enforces_pick_budget() -> None:
