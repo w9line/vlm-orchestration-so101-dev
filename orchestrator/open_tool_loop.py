@@ -65,25 +65,34 @@ def _parse_goal_json(raw: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError("Goal parse output must be a JSON object")
     kind = raw.get("kind")
-    if kind not in {"box", "zone", "stack", "negated", "other"}:
+    if not isinstance(kind, str) or kind not in {"box", "zone", "stack", "negated", "other"}:
         raise ValueError(f"Unsupported goal kind: {kind!r}")
     obj = raw.get("object_id")
     dest = raw.get("destination")
     sup = raw.get("support_id")
     reason = str(raw.get("reason") or "").strip()[:160]
-    if obj is not None and obj not in _CUBE_IDS:
-        obj = None
-    if dest is not None and dest not in (_ZONE_IDS | {"box"}):
-        dest = None
-    if sup is not None and sup not in _CUBE_IDS:
-        sup = None
-    if kind == "box" and obj is not None:
+    if obj is not None:
+        if not isinstance(obj, str) or obj not in _CUBE_IDS:
+            raise ValueError(f"Invalid goal_parse.object_id: {obj!r}")
+    if dest is not None:
+        if not isinstance(dest, str) or dest not in (_ZONE_IDS | {"box"}):
+            raise ValueError(f"Invalid goal_parse.destination: {dest!r}")
+    if sup is not None:
+        if not isinstance(sup, str) or sup not in _CUBE_IDS:
+            raise ValueError(f"Invalid goal_parse.support_id: {sup!r}")
+    if kind == "box":
+        if obj is None:
+            raise ValueError("goal_parse.kind='box' requires valid object_id")
         dest = "box"
         sup = None
-    elif kind == "zone" and (obj is None or dest not in _ZONE_IDS):
-        kind = "other"
-    elif kind == "stack" and (obj is None or sup is None or obj == sup):
-        kind = "other"
+    elif kind == "zone":
+        if obj is None or dest not in _ZONE_IDS:
+            raise ValueError("goal_parse.kind='zone' requires valid object_id and zone destination")
+        sup = None
+    elif kind == "stack":
+        if obj is None or sup is None or obj == sup:
+            raise ValueError("goal_parse.kind='stack' requires distinct valid object_id and support_id")
+        dest = None
     return {"kind": kind, "object_id": obj, "destination": dest, "support_id": sup, "reason": reason}
 
 _BOX_COLOR_PHRASE_RE = re.compile(
@@ -104,8 +113,9 @@ _COLOR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 _NEGATION_RE = re.compile(
     r"(?:"
-    r"\b(?:do\s+not|don['’]t|never|avoid|refuse\s+to)\b"
-    r"|\bnot\s+(?:put|place|move|pick|touch|grab|drop|lift|transfer)\b"
+    r"\b(?:do\s+not|don['’]t|never|avoid|refuse\s+to|forbid[a-z]*|prohibit[a-z]*)\b"
+    r"|\bnot\s+(?:put|place|move|pick|touch|grab|drop|lift|transfer|stack)\b"
+    r"|\b(?:запрещ[а-я]*|нельзя|не\s+смей(?:те)?|воздерж[а-я]*)\b"
     r"|\bне\s+(?:надо|нужно|следует|клади(?:те)?|ставь(?:те)?|переноси(?:те)?|перемещай(?:те)?|трогай(?:те)?|бери(?:те)?|двигай(?:те)?|убирай(?:те)?|помещай(?:те)?|поднимай(?:те)?|хватай(?:те)?)\b"
     r"|\bничего\s+не\b"
     r")",
@@ -824,12 +834,30 @@ def run_open_tool_loop(
                     report_status="stopped",
                     headline_override="Команда отклонена до запуска (отрицание / запрет действия)",
                 )
-            if g_obj["kind"] == "box" and g_obj.get("object_id"):
-                parsed_goal = (str(g_obj["object_id"]), "box")
-            elif g_obj["kind"] == "zone" and g_obj.get("object_id") and g_obj.get("destination"):
-                parsed_goal = (str(g_obj["object_id"]), str(g_obj["destination"]))
-            elif g_obj["kind"] == "stack" and g_obj.get("object_id") and g_obj.get("support_id"):
-                parsed_goal = (str(g_obj["object_id"]), f"stack:{g_obj['support_id']}")
+            if g_obj["kind"] in {"box", "zone", "stack"}:
+                proposed_str = (
+                    f"{g_obj['object_id']} → box"
+                    if g_obj["kind"] == "box"
+                    else f"{g_obj['object_id']} → {g_obj['destination']}"
+                    if g_obj["kind"] == "zone"
+                    else f"{g_obj['object_id']} на {g_obj['support_id']}"
+                )
+                return _finish(
+                    False,
+                    "goal_confirmation_required",
+                    f"Свободная формулировка неоднозначна; модель предложила цель ({proposed_str}). "
+                    "Уточните конкретный кубик (красный/зелёный/синий/жёлтый) и место назначения "
+                    "(коробка, left/center/right или опорный кубик) до запуска.",
+                    verify_payload={
+                        "status": "unverified",
+                        "goal_satisfied": False,
+                        "source": "goal_parse",
+                        "proposed_goal": g_obj,
+                        "detail": f"Требуется подтверждение цели до движения ({proposed_str}).",
+                    },
+                    report_status="stopped",
+                    headline_override="Требуется уточнение цели до запуска (движения не выполнялись)",
+                )
         except PlannerTransportError as exc:
             reason_code = "timeout_exceeded" if exc.code == "timeout_exceeded" else "vlm_transport_error"
             detail = str(exc).strip()[:200]
@@ -850,9 +878,37 @@ def run_open_tool_loop(
                 }
             )
             return _finish(False, reason_code, f"Сбой API/сети на разборе цели: {detail}")
-        except Exception:  # noqa: BLE001
-            # Non-fatal: continue open-tool execution with unverified fallback goal.
-            pass
+        except Exception as exc:  # noqa: BLE001
+            detail = str(exc).strip()[:180]
+            _emit(
+                {
+                    "run_id": run_id,
+                    "event_type": "role_decision",
+                    "step": 0,
+                    "role": "goal_parse",
+                    "status": "failed",
+                    "reason": "invalid_goal_parse",
+                    "model": client.config.model,
+                    "error_code": "invalid_goal_parse",
+                    "error_detail": detail,
+                    "attempts_made": 1,
+                    "format_repairs": 0,
+                    "output": None,
+                }
+            )
+            return _finish(
+                False,
+                "invalid_goal_parse",
+                f"Ошибка разбора цели команды (движения не выполнялись): {detail}",
+                verify_payload={
+                    "status": "unverified",
+                    "goal_satisfied": False,
+                    "source": "goal_parse",
+                    "detail": detail,
+                },
+                report_status="stopped",
+                headline_override="Ошибка разбора цели команды (движение остановлено)",
+            )
 
     while True:
         remaining_s = limits.timeout_s - (time.monotonic() - start_mono)

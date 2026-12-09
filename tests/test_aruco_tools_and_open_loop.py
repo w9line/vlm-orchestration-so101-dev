@@ -610,39 +610,82 @@ def test_open_tool_loop_verifies_stack_and_rejects_wrong_support() -> None:
     assert res_wrong.final_verify["source"] == "verify_stack"
 
 
-def test_open_tool_loop_vlm_goal_parse_handles_freeform_phrasing_and_implicit_negation() -> None:
-    # 1) Freeform phrasing with typo/slang not matched by regex -> VLM goal_parse extracts stack(red on blue) -> independent verify_stack confirms
-    plugin = _FakeArucoPlugin()
-    replies = iter(
-        [
-            {"kind": "stack", "object_id": "red", "destination": None, "support_id": "blue", "reason": "build tower"},
-            {"type": "tool_call", "tool": "calibrate", "arguments": {}, "rationale": "cal"},
-            {"type": "tool_call", "tool": "pick", "arguments": {"object_id": "red"}, "rationale": "pick red"},
-            {"type": "tool_call", "tool": "place", "arguments": {"target_id": "blue"}, "rationale": "stack"},
-            {"type": "finish", "success": True, "reason": "goal_satisfied", "summary": "done"},
-        ]
-    )
-    events: list[dict[str, Any]] = []
-    client = OpenToolVLMClient(
-        VLMConfig(base_url="https://example.test/v1", model="test-vlm", api_key="sk-test", frame_mode="none"),
-        transport=lambda *_a: _resp(next(replies)),
-    )
-    res = run_open_tool_loop(
-        instruction="Сделай башенку: алый кубик сверху морского",
-        client=client,
-        plugin=plugin,
-        limits=OpenToolLimits(max_actions=8, max_pick_attempts=3, timeout_s=30.0),
-        on_event=events.append,
-    )
-    assert res.success is True
-    assert res.reason == "goal_satisfied"
-    assert res.final_verify["goal_satisfied"] is True
-    assert res.final_verify["source"] == "verify_stack"
-    assert res.final_verify["verified_object"] == "red"
-    assert res.final_verify["verified_support"] == "blue"
-    assert any(e.get("event_type") == "role_decision" and e.get("role") == "goal_parse" for e in events)
+def test_open_tool_loop_goal_parse_regressions_prohibition_error_and_substituted_goal() -> None:
+    # Regression 1: Prohibition ("Запрещаю перемещать жёлтый кубик вправо") must NOT bypass negation guard
+    assert extract_aruco_goal("Запрещаю перемещать жёлтый кубик вправо") == (None, None)
+    plugin_forbid = _FakeArucoPlugin()
+    called_forbid = False
 
-    # 2) Implicit negation missed by regex -> VLM goal_parse returns kind='negated' -> 0 motions
+    def _forbid_transport(*_a: Any) -> dict[str, Any]:
+        nonlocal called_forbid
+        called_forbid = True
+        return _resp({"type": "tool_call", "tool": "pick", "arguments": {"object_id": "yellow"}, "rationale": "bad"})
+
+    client_forbid = OpenToolVLMClient(
+        VLMConfig(base_url="https://example.test/v1", model="test-vlm", api_key="sk-test", frame_mode="none"),
+        transport=_forbid_transport,
+    )
+    res_forbid = run_open_tool_loop(
+        instruction="Запрещаю перемещать жёлтый кубик вправо",
+        client=client_forbid,
+        plugin=plugin_forbid,
+        limits=OpenToolLimits(max_actions=8, max_pick_attempts=3, timeout_s=30.0),
+    )
+    assert res_forbid.success is False
+    assert res_forbid.reason == "negated_instruction"
+    assert res_forbid.steps_executed == 0
+    assert res_forbid.final_verify["goal_satisfied"] is False
+    assert called_forbid is False
+
+    # Regression 2: Parser error (object_id=[]) on "Leave every cube alone" MUST stop before any motion and log failure
+    plugin_err = _FakeArucoPlugin()
+    events_err: list[dict[str, Any]] = []
+    client_err = OpenToolVLMClient(
+        VLMConfig(base_url="https://example.test/v1", model="test-vlm", api_key="sk-test", frame_mode="none"),
+        transport=lambda *_a: _resp({"kind": "other", "object_id": [], "destination": None, "support_id": None, "reason": "bad"}),
+    )
+    res_err = run_open_tool_loop(
+        instruction="Leave every cube alone",
+        client=client_err,
+        plugin=plugin_err,
+        limits=OpenToolLimits(max_actions=8, max_pick_attempts=3, timeout_s=30.0),
+        on_event=events_err.append,
+    )
+    assert res_err.success is False
+    assert res_err.reason == "invalid_goal_parse"
+    assert res_err.steps_executed == 0
+    assert res_err.final_verify["goal_satisfied"] is False
+    assert any(
+        e.get("event_type") == "role_decision"
+        and e.get("role") == "goal_parse"
+        and e.get("status") == "failed"
+        and e.get("reason") == "invalid_goal_parse"
+        for e in events_err
+    )
+
+    # Regression 3: Substituted goal from parser (freeform scarlet cube -> parser returns yellow->right) MUST ask confirmation before motion
+    plugin_sub = _FakeArucoPlugin()
+    events_sub: list[dict[str, Any]] = []
+    client_sub = OpenToolVLMClient(
+        VLMConfig(base_url="https://example.test/v1", model="test-vlm", api_key="sk-test", frame_mode="none"),
+        transport=lambda *_a: _resp(
+            {"kind": "zone", "object_id": "yellow", "destination": "right", "support_id": None, "reason": "substituted"}
+        ),
+    )
+    res_sub = run_open_tool_loop(
+        instruction="Переложи алый кубик подальше вбок",
+        client=client_sub,
+        plugin=plugin_sub,
+        limits=OpenToolLimits(max_actions=8, max_pick_attempts=3, timeout_s=30.0),
+        on_event=events_sub.append,
+    )
+    assert res_sub.success is False
+    assert res_sub.reason == "goal_confirmation_required"
+    assert res_sub.steps_executed == 0
+    assert res_sub.final_verify["goal_satisfied"] is False
+    assert res_sub.final_verify["proposed_goal"]["object_id"] == "yellow"
+
+    # Regression 4: Implicit negation caught by goal_parse -> 0 motions
     plugin_neg = _FakeArucoPlugin()
     client_neg = OpenToolVLMClient(
         VLMConfig(base_url="https://example.test/v1", model="test-vlm", api_key="sk-test", frame_mode="none"),
@@ -671,7 +714,7 @@ def test_open_tool_loop_enforces_pick_budget() -> None:
         transport=_transport,
     )
     result = run_open_tool_loop(
-        instruction="Возьми красный кубик",
+        instruction="Положи красный кубик в зелёную коробку",
         client=client,
         plugin=plugin,
         limits=OpenToolLimits(max_actions=10, max_pick_attempts=2, timeout_s=30.0),
