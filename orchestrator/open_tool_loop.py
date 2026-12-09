@@ -60,7 +60,10 @@ TASK_DECOMPOSE_SYSTEM_PROMPT = (
     "Available cubes on the table: red, green, blue, yellow.\n"
     "Available verifiable subtask kinds:\n"
     '- "box": put a specific cube (`object_id`) into the green box/bin/container (`destination="box"`, `support_id=null`).\n'
-    '- "zone": move/place a specific cube (`object_id`) into a table zone (`destination="left"|"center"|"right"|"left_front"|"center_front"|"right_front"|"left_middle"|"center_middle"|"right_middle"|"left_back"|"center_back"|"right_back"`, `support_id=null`). Use `"left"`/`"center"`/`"right"` for plain left/center/right requests; use `*_front` / `*_middle` / `*_back` only when depth (near robot / middle / front camera edge) is specified.\n'
+    '- "zone": move/place a specific cube (`object_id`) into a table zone (`destination="left"|"center"|"right"|"left_front"|"center_front"|"right_front"|"left_middle"|"center_middle"|"right_middle"|"left_back"|"center_back"|"right_back"`, `support_id=null`).\n'
+    '  Depth orientation in the table view (robot base is at the BACK/FAR side, camera is at the FRONT/VIEWER edge):\n'
+    '  * Use `"left"` / `"center"` / `"right"` for plain directions OR foreground/forward moves ("вперёд", "ближе к камере", "на передний край", "forward") because `center` (`v=0.90`) is the clear foreground row in front of the cubes.\n'
+    '  * In `sector` naming, `*_back` (`left_back`, `center_back`, `right_back`) is the FOREGROUND edge closer to the camera, whereas `*_front` (`left_front`, `center_front`, `right_front`) is the BACK row right next to the robot base ("назад к роботу", "вглубь к базе"). NEVER map "вперёд" / "forward" to `*_front`!\n'
     '- "stack": place one specific cube (`object_id`) on top of another cube (`support_id`, `destination=null`).\n'
     "Rules:\n"
     '- If the instruction forbids or negates touching/moving cubes (e.g. "не трогай", "запрещаю", "оставь кубик в покое", "do not move", "leave every cube alone"), return status="negated" with subtasks=[].\n'
@@ -86,6 +89,7 @@ ARUCO_TOOL_PLAN_PROMPT = (
     "- For `stack`, pick `object_id` then call `stack_cube(target_object_id=support_id)` or `place(target_id=support_id)`.\n"
     "- For `box`, pick `object_id` then call `place(target_id=\"box\")`.\n"
     "- If `replan_reason` mentions `TARGET_UNREACHABLE` or `LOCALIZATION_FAILED`, plan `home({})` FIRST before retrying.\n"
+    "- NEVER call `home({})` while holding a cube (`scene_state.held_object_id != null`) after `ZONE_OCCUPIED` or `PLACEMENT_FAILED`; instead place at a clear sector matching `active_subtask` or call `release({})` cleanly over a free spot.\n"
     "- Return status='stop' with steps=[] ONLY if infeasible or out of remaining budgets."
 )
 
@@ -109,6 +113,7 @@ ARUCO_RECOVERY_PROMPT = (
     "- For the FIRST `TARGET_UNREACHABLE` or `LOCALIZATION_FAILED`, choose `replan_subtask` with `suggested_tool_hint=\"home\"`.\n"
     "- If `error_code` is `TARGET_UNREACHABLE` or `LOCALIZATION_FAILED` and `consecutive_same_errors >= 2`, return `action=\"stop\"` (target is genuinely unreachable).\n"
     "- For `GRASP_FAILED`, `PLACEMENT_FAILED`, or `OBJECT_NOT_FOUND` while budgets remain, choose `replan_subtask` (with hint e.g. `pick`, `observe`, or `place`).\n"
+    "- For `ZONE_OCCUPIED` (`retryable=false`), return `action=\"escalate\"` (do NOT suggest `home` while holding a cube!) unless a different clear sector (`suggested_tool_hint=\"place_center\"`) applies.\n"
     "- Never propose `retry_step` for placement when `state_after.held_object_id` is null (`replan_subtask` to `pick` instead).\n"
     "- Never claim or stop with `task_already_completed` / completion in Role 4; only independent physical verification confirms completion. If placement returned an error even though the cube looks close to target, return `action=\"replan_subtask\"` (with hint `observe` or `pick`).\n"
     "- If remaining pick/action budget is exhausted or failure is fatal, return `action=\"stop\"`."
@@ -546,7 +551,7 @@ class OpenToolLimits:
     max_tool_replans_per_subtask: int = 10
     max_task_replans: int = 2
     max_uncertain_rechecks: int = 1
-    timeout_s: float = 420.0
+    timeout_s: float = 600.0
 
 
 def _parse_open_decision(raw: dict[str, Any]) -> dict[str, Any]:
@@ -1588,8 +1593,11 @@ def run_open_tool_loop(
                     return "stop", sanitize_code(rec_obj["reason_code"], "recovery_stopped"), f"Role 4 (recovery) остановила выполнение ({rec_obj['reason_code']}).", None
                 if rec_obj["action"] == "escalate":
                     return "escalate", sanitize_code(rec_obj["reason_code"], "subtask_escalated"), f"Role 4 эскалировала подзадачу {st_id}.", None
-                if err_code in {"TARGET_UNREACHABLE", "LOCALIZATION_FAILED"} and consecutive_same_errors >= 3:
-                    return "stop", sanitize_code(err_code, "repeated_unreachable"), f"Повторяющийся необратимый сбой {err_code} ({consecutive_same_errors} раза подряд).", None
+                if (
+                    (err_code in {"TARGET_UNREACHABLE", "LOCALIZATION_FAILED"} and consecutive_same_errors >= 3)
+                    or (err_code == "ZONE_OCCUPIED" and consecutive_same_errors >= 2)
+                ):
+                    return "stop", sanitize_code(err_code, "repeated_unreachable"), f"Повторяющийся физический сбой {err_code} ({consecutive_same_errors} раза подряд).", None
                 hint = f" hint={rec_obj['suggested_tool_hint']}" if rec_obj.get("suggested_tool_hint") else ""
                 replan_reason = f"{err_code}: {rec_obj['reason_code']}{hint}"
                 continue

@@ -476,12 +476,12 @@ class DemoSessionManager:
         if not isinstance(max_pick_attempts, int) or isinstance(max_pick_attempts, bool) or max_pick_attempts < 1 or max_pick_attempts > 10:
             raise ValueError("max_pick_attempts must be an integer in [1, 10]")
         max_actions = payload.get("max_actions", max(14, max_pick_attempts + 4))
-        default_timeout = 420.0 if playback_speed > 0 else 180.0
+        default_timeout = 600.0 if playback_speed > 0 else 240.0
         timeout_s = payload.get("timeout_s", default_timeout)
         if not isinstance(max_actions, int) or isinstance(max_actions, bool) or max_actions < 1 or max_actions > 40:
             raise ValueError("max_actions must be an integer in [1, 40]")
-        if not isinstance(timeout_s, (int, float)) or isinstance(timeout_s, bool) or timeout_s <= 0 or timeout_s > 600:
-            raise ValueError("timeout_s must be in (0, 600]")
+        if not isinstance(timeout_s, (int, float)) or isinstance(timeout_s, bool) or timeout_s <= 0 or timeout_s > 900:
+            raise ValueError("timeout_s must be in (0, 900]")
 
         raw_api_key = payload.get("api_key")
         if raw_api_key is not None and not isinstance(raw_api_key, str):
