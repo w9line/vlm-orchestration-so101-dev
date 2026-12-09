@@ -673,9 +673,9 @@
             <input id="apiKeyInput" type="password" autocomplete="off" placeholder="sk-... (оставьте пустым, если ключ уже задан на сервере / в .env)" />
           </div>
 
-          <div class="controls-grid" style="margin-bottom:10px;">
+          <div class="controls-grid" style="margin-bottom:8px;">
             <div>
-              <label class="field-label" for="vlmModelInput">Модель VLM</label>
+              <label class="field-label" for="vlmModelInput">Основная модель VLM</label>
               <input id="vlmModelInput" type="text" value="google/gemini-3.1-flash-lite" />
             </div>
             <div>
@@ -684,18 +684,48 @@
             </div>
           </div>
 
+          <details style="margin-bottom:10px; border:1px solid var(--border); border-radius:8px; padding:6px 10px; background:#0d121b;">
+            <summary style="cursor:pointer; font-size:12px; color:var(--accent);">Настроить 6 отдельных моделей по ролям (опционально)</summary>
+            <div class="controls-grid" style="margin-top:8px;">
+              <div>
+                <label class="field-label" for="roleModelDecompose">1. decompose (разбор)</label>
+                <input id="roleModelDecompose" type="text" placeholder="как основная модель" />
+              </div>
+              <div>
+                <label class="field-label" for="roleModelToolPlan">2. tool_plan (план шагов)</label>
+                <input id="roleModelToolPlan" type="text" placeholder="как основная модель" />
+              </div>
+              <div>
+                <label class="field-label" for="roleModelStepVerify">3. step_verify (PNG шаг)</label>
+                <input id="roleModelStepVerify" type="text" placeholder="как основная модель" />
+              </div>
+              <div>
+                <label class="field-label" for="roleModelRecovery">4. recovery (сбой)</label>
+                <input id="roleModelRecovery" type="text" placeholder="как основная модель" />
+              </div>
+              <div>
+                <label class="field-label" for="roleModelSubtaskVerify">6. subtask_verify (подзадача)</label>
+                <input id="roleModelSubtaskVerify" type="text" placeholder="как основная модель" />
+              </div>
+              <div>
+                <label class="field-label" for="roleModelMissionVerify">5. mission_verify (итог)</label>
+                <input id="roleModelMissionVerify" type="text" placeholder="как основная модель" />
+              </div>
+            </div>
+          </details>
+
           <div class="controls-grid" style="margin-bottom:10px;">
             <div>
               <label class="field-label" for="backendSelect">Симулятор MuJoCo</label>
               <select id="backendSelect">
-                <option value="aruco" selected>ArUco Tools (новый, открытые инструменты)</option>
+                <option value="aruco" selected>ArUco Tools (новый, 23 инструмента)</option>
                 <option value="oracle">MuJoCo Oracle (базовый v0.3)</option>
               </select>
             </div>
             <div>
               <label class="field-label" for="plannerSelect">Режим оркестратора (VLM)</label>
               <select id="plannerSelect">
-                <option value="vlm_open_tools" selected>VLM · Открытые инструменты (ArUco)</option>
+                <option value="vlm_open_tools" selected>VLM · 6 ролей + 23 инструмента (ArUco)</option>
                 <option value="vlm_roles">VLM · 6 ролей (две петли, Oracle)</option>
                 <option value="vlm">VLM · 1 роль (Single Loop, Oracle)</option>
               </select>
@@ -1137,8 +1167,8 @@
             details = `Режим: ${esc(ev.planner_mode)} · скорость: ${ev.playback_speed}× · seed=${ev.seed}`;
           } else if (ev.reason === "open_tool_mode") {
             cls = "ok";
-            title = `Открытый режим VLM (${esc(ev.backend || "aruco")})`;
-            details = `seed=${ev.seed} · скорость: ${ev.playback_speed}× · VLM сам вызывает инструменты робота`;
+            title = `6-ролевая архитектура VLM (${esc(ev.backend || "aruco")})`;
+            details = `seed=${ev.seed} · скорость: ${ev.playback_speed}× · decompose → tool_plan → step_verify → recovery → subtask_verify → mission_verify`;
           } else if (ev.reason === "role_decompose_pending") {
             cls = "info";
             title = `Запуск 6-ролевой VLM на MuJoCo`;
@@ -1167,16 +1197,30 @@
           details = `попыток=${ev.attempts_made ?? 1}${repPart}${framePart} · ${ev.latency_ms ?? 0}ms${costPart}`;
           if (ev.error_detail) {
             diagHtml = `<div class="ev-diag"><strong>Причина сбоя API/сети:</strong> ${esc(ev.error_detail)}</div>`;
-          } else if (ev.role === "task_decompose" && ev.output && typeof ev.output === "object") {
+          } else if (ev.role === "decompose" && ev.output && typeof ev.output === "object") {
             const d = ev.output;
             const subs = Array.isArray(d.subtasks)
-              ? d.subtasks.map((s) => `${s.subtask_id}:${s.object_id}→${s.kind === "stack" ? `на ${s.support_id}` : s.destination}`).join(" ; ")
+              ? d.subtasks.map((s) => s.subtask_id + ":" + (s.object_id || s.target_object || "?") + "→" + (s.kind === "stack" ? ("на " + s.support_id) : (s.destination?.region || s.destination || "?"))).join(" ; ")
               : "";
-            diagHtml = `<div class="ev-diag"><code>task_decompose(${esc(d.status)}${subs ? `: ${esc(subs)}` : ""})</code>${d.reason ? ` — ${esc(d.reason)}` : ""}</div>`;
-          } else if (ev.role === "goal_parse" && ev.output && typeof ev.output === "object") {
-            const g = ev.output;
-            const target = g.kind === "stack" ? `${g.object_id} → на ${g.support_id}` : g.kind === "zone" ? `${g.object_id} → ${g.destination}` : g.kind === "box" ? `${g.object_id} → box` : g.kind;
-            diagHtml = `<div class="ev-diag"><code>goal_parse(${esc(target)})</code>${g.reason ? ` — ${esc(g.reason)}` : ""}</div>`;
+            diagHtml = `<div class="ev-diag"><code>decompose(${esc(d.status)}${subs ? `: ${esc(subs)}` : ""})</code>${d.reason ? ` — ${esc(d.reason)}` : ""}</div>`;
+          } else if (ev.role === "tool_plan" && ev.output && typeof ev.output === "object") {
+            const tp = ev.output;
+            const stepStr = Array.isArray(tp.steps)
+              ? tp.steps.map((s) => `${s.tool}(${JSON.stringify(s.arguments || {})})`).join(" → ")
+              : "";
+            diagHtml = `<div class="ev-diag"><code>tool_plan(${esc(tp.status)}: ${esc(stepStr || tp.reason)})</code></div>`;
+          } else if (ev.role === "step_verify" && ev.output && typeof ev.output === "object") {
+            const sv = ev.output;
+            diagHtml = `<div class="ev-diag"><code>step_verify(${esc(sv.status)}, ${esc(sv.reason_code)})</code>${Array.isArray(sv.evidence) && sv.evidence.length ? ` — ${esc(sv.evidence.join(" | "))}` : ""}</div>`;
+          } else if (ev.role === "recovery" && ev.output && typeof ev.output === "object") {
+            const r = ev.output;
+            diagHtml = `<div class="ev-diag"><code>recovery(${esc(r.action)}, ${esc(r.reason_code)}${r.suggested_tool_hint ? `, hint=${esc(r.suggested_tool_hint)}` : ""})</code></div>`;
+          } else if (ev.role === "subtask_verify" && ev.output && typeof ev.output === "object") {
+            const s6 = ev.output;
+            diagHtml = `<div class="ev-diag"><code>subtask_verify(${esc(s6.decision)}, ${esc(s6.reason_code)})</code>${s6.unmet_condition ? ` — ${esc(s6.unmet_condition)}` : ""}</div>`;
+          } else if (ev.role === "mission_verify" && ev.output && typeof ev.output === "object") {
+            const mv = ev.output;
+            diagHtml = `<div class="ev-diag"><code>mission_verify(${esc(mv.decision)}, ${esc(mv.reason_code)})</code>${mv.summary ? ` — ${esc(mv.summary)}` : ""}</div>`;
           } else if (ev.role === "open_vlm" && ev.output && typeof ev.output === "object") {
             const out = ev.output;
             const summaryLine = out.tool
@@ -1423,8 +1467,9 @@
       const backendPresets = {
         aruco: [
           { label: "Красный → Коробка", cmd: "Положи красный кубик в зелёную коробку" },
-          { label: "Красный → Left", cmd: "Положи красный кубик в левую зону (place_left)" },
+          { label: "Красный → Left", cmd: "Положи красный кубик в левую зону" },
           { label: "Красный на синий (stack)", cmd: "Поставь красный кубик на синий кубик" },
+          { label: "3 задачи (с союзом «и»)", cmd: "перенеси синий куб влево а потом красный куб в зеленый контейнер и зеленый куб вправо" },
           { label: "Отрицание (0 движений)", cmd: "Do not put the red cube in the box" },
         ],
         oracle: [
@@ -1547,6 +1592,19 @@
           activeEs = null;
         }
 
+        const roleModels = {};
+        const roleInputMap = {
+          decompose: $("roleModelDecompose")?.value.trim(),
+          tool_plan: $("roleModelToolPlan")?.value.trim(),
+          step_verify: $("roleModelStepVerify")?.value.trim(),
+          recovery: $("roleModelRecovery")?.value.trim(),
+          subtask_verify: $("roleModelSubtaskVerify")?.value.trim(),
+          mission_verify: $("roleModelMissionVerify")?.value.trim(),
+        };
+        for (const [rk, rv] of Object.entries(roleInputMap)) {
+          if (rv) roleModels[rk] = rv;
+        }
+
         const payload = {
           instruction,
           planner_mode: $("plannerSelect").value,
@@ -1558,6 +1616,7 @@
           max_actions: Number($("maxActionsInput").value || 16),
           seed: Number($("seedInput").value || 0),
           vlm_model: $("vlmModelInput").value.trim() || undefined,
+          role_models: Object.keys(roleModels).length ? roleModels : undefined,
           vlm_base_url: $("vlmBaseUrlInput").value.trim() || undefined,
           api_key: enteredKey || undefined,
         };

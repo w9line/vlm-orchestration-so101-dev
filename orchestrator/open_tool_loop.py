@@ -29,6 +29,12 @@ from .planners.vlm import (
     describe_transport_error,
     encode_rgb8_base64_to_png_data_url,
 )
+from .roles.contracts import (
+    MissionAssessment,
+    RecoveryDecision,
+    StepAssessment,
+    SubtaskAssessment,
+)
 
 OPEN_TOOL_SYSTEM_PROMPT = (
     "You are an autonomous VLM step planner for the SO-101 tabletop robotic arm.\n"
@@ -49,7 +55,7 @@ OPEN_TOOL_SYSTEM_PROMPT = (
 )
 
 TASK_DECOMPOSE_SYSTEM_PROMPT = (
-    "You are Role 1 (task_decompose) of the SO-101 tabletop robotic arm orchestrator.\n"
+    "You are Role 1 (decompose) of the 6-role SO-101 tabletop robotic arm orchestrator.\n"
     "Your job is to decompose ANY Russian or English user instruction into an ordered list of verifiable tabletop subtasks.\n"
     "Available cubes on the table: red, green, blue, yellow.\n"
     "Available verifiable subtask kinds:\n"
@@ -64,6 +70,66 @@ TASK_DECOMPOSE_SYSTEM_PROMPT = (
     "- NEVER drop later subtasks. NEVER substitute a different cube color than requested.\n"
     "Return EXACTLY ONE JSON object with NO extra text:\n"
     '{"status":"ok"|"negated"|"ambiguous"|"unsupported","subtasks":[{"subtask_id":"s1","kind":"box"|"zone"|"stack","object_id":"red"|"green"|"blue"|"yellow","destination":"box"|"left"|"center"|"right"|null,"support_id":"red"|"green"|"blue"|"yellow"|null,"description":"<short description>"}],"reason":"<short explanation>"}'
+)
+
+ARUCO_TOOL_PLAN_PROMPT = (
+    "You are Role 2 (tool_plan) of the 6-role SO-101 tabletop robotic arm orchestrator.\n"
+    "Plan 1 to 4 sequential robot tool calls from `allowed_tools` to accomplish `active_subtask`.\n"
+    "Return EXACTLY ONE JSON object with NO extra text:\n"
+    '{"status":"ok"|"stop","subtask_id":"<id>","steps":[{"tool":"<name>","arguments":{...},"rationale":"<short reason>"}],"reason":"<snake_case>"}\n'
+    "Rules:\n"
+    "- Echo `subtask_id` from `active_subtask.subtask_id` EXACTLY.\n"
+    "- Match each tool's JSON Schema strictly (argument names, enums, numeric bounds, no extra keys).\n"
+    "- If `scene_state.calibrated` is false and `calibrate` is in `allowed_tools`, make `calibrate({})` your first step.\n"
+    "- If empty-handed and calibrated, plan `pick` then placement; if already holding the target cube, plan placement directly.\n"
+    "- For `zone` (`left`/`center`/`right`), prefer `place_left`, `place_center`, or `place_right` over arbitrary `place_in_sector`.\n"
+    "- For `stack`, pick `object_id` then call `stack_cube(target_object_id=support_id)` or `place(target_id=support_id)`.\n"
+    "- For `box`, pick `object_id` then call `place(target_id=\"box\")`.\n"
+    "- If `replan_reason` mentions `TARGET_UNREACHABLE` or `LOCALIZATION_FAILED`, plan `home({})` FIRST before retrying.\n"
+    "- Return status='stop' with steps=[] ONLY if infeasible or out of remaining budgets."
+)
+
+ARUCO_STEP_VERIFY_PROMPT = (
+    "You are Role 3 (step_verify) of the 6-role SO-101 orchestrator.\n"
+    "Evaluate the executed tool call using `executed_call`, `plugin_result`, `state_before`, `state_after`, and any attached camera PNG.\n"
+    "Return EXACTLY ONE JSON object with NO extra text and exact keys:\n"
+    '{"status":"passed"|"failed"|"uncertain","reason_code":"<snake_case>","evidence":["..."],"state_matches_expected":true|false}\n'
+    "Rules:\n"
+    "- If `plugin_result.success` is false, you MUST return status='failed' and state_matches_expected=false.\n"
+    "- Use lowercase snake_case for `reason_code` (e.g. `step_ok`, `grasp_failed`, `target_unreachable`).\n"
+    "- Provide 1 to 4 concise strings in `evidence` (mention visual camera check if image attached)."
+)
+
+ARUCO_RECOVERY_PROMPT = (
+    "You are Role 4 (recovery) of the 6-role SO-101 orchestrator.\n"
+    "A robot step failed. Recommend bounded recovery from `error_code`, `retryable`, `failed_call`, `step_assessment`, `state_after`, and remaining budgets.\n"
+    "Return EXACTLY ONE JSON object with NO extra text and exact keys:\n"
+    '{"action":"retry_step"|"replan_subtask"|"escalate"|"stop","reason_code":"<snake_case>","suggested_tool_hint":null|"<tool_name>"}\n'
+    "Rules:\n"
+    "- For `TARGET_UNREACHABLE` or `LOCALIZATION_FAILED`, choose `replan_subtask` with `suggested_tool_hint=\"home\"`.\n"
+    "- For `GRASP_FAILED`, `PLACEMENT_FAILED`, or `OBJECT_NOT_FOUND` while budgets remain, choose `replan_subtask` (with hint e.g. `pick`, `observe`, or `place`).\n"
+    "- Never propose `retry_step` for placement when `state_after.held_object_id` is null (`replan_subtask` to `pick` instead).\n"
+    "- If remaining pick/action budget is exhausted or failure is fatal, return `action=\"stop\"`."
+)
+
+ARUCO_SUBTASK_VERIFY_PROMPT = (
+    "You are Role 6 (subtask_verify) of the 6-role SO-101 orchestrator.\n"
+    "Assess whether `active_subtask` is physically complete using `independent_verify` and fresh `scene_state`.\n"
+    "Return EXACTLY ONE JSON object with NO extra text and exact keys:\n"
+    '{"decision":"complete"|"continue"|"escalate","reason_code":"<snake_case>","unmet_condition":null|"<short reason>"}\n'
+    "Rules:\n"
+    "- Return `decision=\"complete\"` ONLY when `independent_verify.goal_satisfied` is true and `scene_state.gripper_released` is true.\n"
+    "- Otherwise return `decision=\"continue\"` (more tool steps / replan needed) if budget allows, or `escalate` if infeasible."
+)
+
+ARUCO_MISSION_VERIFY_PROMPT = (
+    "You are Role 5 (mission_verify) of the 6-role SO-101 orchestrator.\n"
+    "Perform the final outer-loop verification of the entire user `instruction` using `mission_verify_summary`, `confirmed_subtasks`, `pending_subtasks`, and `final_scene_state`.\n"
+    "Return EXACTLY ONE JSON object with NO extra text and exact keys:\n"
+    '{"decision":"complete"|"replan_task"|"stop","reason_code":"<snake_case>","summary":"<short explanation>"}\n'
+    "Rules:\n"
+    "- Return `decision=\"complete\"` ONLY when `mission_verify_summary.goal_satisfied` is true and `pending_subtasks` is empty.\n"
+    "- If any subtask was disturbed or remains pending and `remaining_task_replans > 0`, return `replan_task`; otherwise return `stop`."
 )
 
 _CUBE_IDS = frozenset({"red", "green", "blue", "yellow"})
@@ -455,15 +521,18 @@ def _verify_open_tool_finish(
 
 @dataclass(frozen=True)
 class OpenToolLimits:
-    """Bounded execution limits for open-tool VLM runs."""
+    """Bounded execution limits for 6-role open-tool VLM runs."""
 
     max_actions: int = 16
     max_pick_attempts: int = 10
     max_format_repairs: int = 1
+    max_tool_replans_per_subtask: int = 10
+    max_task_replans: int = 2
+    max_uncertain_rechecks: int = 1
     timeout_s: float = 240.0
 
 
-def _parse_open_decision(raw: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+def _parse_open_decision(raw: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError("Decision must be a JSON object")
     dtype = raw.get("type")
@@ -475,24 +544,112 @@ def _parse_open_decision(raw: dict[str, Any]) -> tuple[str, dict[str, Any]]:
             raise ValueError("tool_call.tool must be a nonempty string")
         if not isinstance(arguments, dict):
             raise ValueError("tool_call.arguments must be a JSON object")
-        return "tool_call", {"tool": tool.strip(), "arguments": dict(arguments), "rationale": rationale}
+        return {"type": "tool_call", "tool": tool.strip(), "arguments": dict(arguments), "rationale": rationale}
     if dtype == "finish":
         success = raw.get("success")
         if not isinstance(success, bool):
             raise ValueError("finish.success must be a boolean")
         reason = sanitize_code(str(raw.get("reason") or ("goal_satisfied" if success else "stopped")), "stopped")
         summary = str(raw.get("summary") or "").strip()[:240]
-        return "finish", {"success": success, "reason": reason, "summary": summary}
+        return {"type": "finish", "success": success, "reason": reason, "summary": summary}
     raise ValueError("Decision.type must be 'tool_call' or 'finish'")
 
 
-class OpenToolVLMClient:
-    """Stateless single-turn OpenAI-compatible VLM client for open-tool selection."""
+def _parse_aruco_tool_plan(raw: dict[str, Any]) -> dict[str, Any]:
+    """Strictly validate Role 2 (tool_plan) JSON output for ArUco tools."""
+    if not isinstance(raw, dict):
+        raise ValueError("tool_plan output must be a JSON object")
+    expected_top = {"status", "subtask_id", "steps", "reason"}
+    if set(raw.keys()) != expected_top:
+        raise ValueError(f"tool_plan keys must match {sorted(expected_top)}, got {sorted(raw.keys())}")
+    status = raw.get("status")
+    if not isinstance(status, str) or status not in {"ok", "stop"}:
+        raise ValueError(f"Unsupported tool_plan.status: {status!r}")
+    subtask_id = raw.get("subtask_id")
+    if not isinstance(subtask_id, str) or not subtask_id.strip():
+        raise ValueError("tool_plan.subtask_id must be a nonempty string")
+    raw_reason = raw.get("reason")
+    if not isinstance(raw_reason, str) or not raw_reason.strip():
+        raise ValueError("tool_plan.reason must be a nonempty string")
+    raw_steps = raw.get("steps")
+    if not isinstance(raw_steps, list):
+        raise ValueError("tool_plan.steps must be a list")
+    if status == "stop" and len(raw_steps) != 0:
+        raise ValueError("tool_plan.status='stop' requires steps=[]")
+    if status == "ok" and not (1 <= len(raw_steps) <= 4):
+        raise ValueError(f"tool_plan.status='ok' requires 1..4 steps, got {len(raw_steps)}")
 
-    def __init__(self, config: VLMConfig, *, transport: TransportFn | None = None) -> None:
+    expected_step_keys = {"tool", "arguments", "rationale"}
+    steps: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_steps):
+        if not isinstance(item, dict):
+            raise ValueError(f"tool_plan.steps[{idx}] must be a JSON object")
+        if set(item.keys()) != expected_step_keys:
+            raise ValueError(
+                f"tool_plan.steps[{idx}] keys must match {sorted(expected_step_keys)}, got {sorted(item.keys())}"
+            )
+        tool = item.get("tool")
+        arguments = item.get("arguments")
+        rationale = item.get("rationale")
+        if not isinstance(tool, str) or not tool.strip():
+            raise ValueError(f"tool_plan.steps[{idx}].tool must be a nonempty string")
+        if not isinstance(arguments, dict):
+            raise ValueError(f"tool_plan.steps[{idx}].arguments must be a JSON object")
+        if not isinstance(rationale, str):
+            raise ValueError(f"tool_plan.steps[{idx}].rationale must be a string")
+        steps.append(
+            {
+                "tool": tool.strip(),
+                "arguments": dict(arguments),
+                "rationale": rationale.strip()[:200],
+            }
+        )
+    return {
+        "status": status,
+        "subtask_id": subtask_id.strip()[:64],
+        "steps": steps,
+        "reason": sanitize_code(raw_reason, "planned"),
+    }
+
+
+def _parse_step_verify_json(raw: dict[str, Any]) -> dict[str, Any]:
+    return StepAssessment.from_dict(raw).to_dict()
+
+
+def _parse_recovery_json(raw: dict[str, Any]) -> dict[str, Any]:
+    return RecoveryDecision.from_dict(raw).to_dict()
+
+
+def _parse_subtask_verify_json(raw: dict[str, Any]) -> dict[str, Any]:
+    return SubtaskAssessment.from_dict(raw).to_dict()
+
+
+def _parse_mission_verify_json(raw: dict[str, Any]) -> dict[str, Any]:
+    return MissionAssessment.from_dict(raw).to_dict()
+
+
+class OpenToolVLMClient:
+    """Stateless single-turn OpenAI-compatible VLM client supporting all 6 orchestrator roles."""
+
+    def __init__(
+        self,
+        config: VLMConfig,
+        *,
+        transport: TransportFn | None = None,
+        role_models: dict[str, str] | None = None,
+    ) -> None:
         self.config = config
         self._transport = transport or _default_http_post
         self.call_history: list[dict[str, Any]] = []
+        self.role_models: dict[str, str] = {
+            str(k): str(v).strip()
+            for k, v in (role_models or {}).items()
+            if isinstance(k, str) and isinstance(v, str) and str(v).strip()
+        }
+
+    def model_for(self, role: str) -> str:
+        """Resolve per-role model override or default configured model."""
+        return self.role_models.get(role) or self.config.model
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -500,15 +657,21 @@ class OpenToolVLMClient:
             headers["Authorization"] = f"Bearer {self.config.api_key}"
         return headers
 
-    def decide(
+    def decide_role(
         self,
         *,
+        role: str,
+        system_prompt: str,
         payload: dict[str, Any],
-        frame_data_url: str | None,
+        validator: Callable[[dict[str, Any]], dict[str, Any]],
+        frame_data_url: str | None = None,
         remaining_timeout_s: float,
         max_format_repairs: int = 1,
-    ) -> tuple[str, dict[str, Any], dict[str, Any]]:
+        max_tokens: int = 450,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Execute one stateless single-turn JSON role call with repair retries and optional image."""
         url = f"{self.config.base_url.rstrip('/')}/chat/completions"
+        model_name = self.model_for(role)
         allowed_attempts = 1 + max(0, int(max_format_repairs))
         repair_err: str | None = None
         total_latency_ms = 0.0
@@ -519,7 +682,7 @@ class OpenToolVLMClient:
         for attempt in range(allowed_attempts):
             rem = remaining_timeout_s - (time.monotonic() - start_mono)
             if rem <= 0:
-                raise PlannerTransportError("timeout_exceeded", "episode deadline exceeded before VLM call")
+                raise PlannerTransportError("timeout_exceeded", f"episode deadline exceeded before {role} call")
             req_timeout = max(0.001, min(self.config.timeout_s, rem))
 
             user_obj = dict(payload)
@@ -535,18 +698,18 @@ class OpenToolVLMClient:
                 user_content = text_block
 
             body = {
-                "model": self.config.model,
+                "model": model_name,
                 "messages": [
-                    {"role": "system", "content": OPEN_TOOL_SYSTEM_PROMPT},
+                    {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_content},
                 ],
                 "temperature": self.config.temperature,
-                "max_tokens": max(320, self.config.max_tokens),
+                "max_tokens": max(max_tokens, int(self.config.max_tokens)),
             }
 
             entry: dict[str, Any] = {
-                "role": "open_vlm",
-                "model": self.config.model,
+                "role": role,
+                "model": model_name,
                 "attempt": attempt + 1,
                 "is_repair": attempt > 0,
                 "frame_attached": frame_data_url is not None,
@@ -592,19 +755,19 @@ class OpenToolVLMClient:
             try:
                 choices = response.get("choices")
                 if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-                    raise ValueError("VLM response missing choices[0]")
+                    raise ValueError(f"{role} VLM response missing choices[0]")
                 msg = choices[0].get("message")
                 if not isinstance(msg, dict):
-                    raise ValueError("VLM response missing choice.message")
+                    raise ValueError(f"{role} VLM response missing choice.message")
                 content = msg.get("content", "")
                 if isinstance(content, list):
                     content = "".join(
                         p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"
                     )
                 if not isinstance(content, str) or not content.strip():
-                    raise ValueError("VLM response content is empty")
+                    raise ValueError(f"{role} VLM response content is empty")
                 parsed_obj = _extract_json_object(content)
-                kind, data = _parse_open_decision(parsed_obj)
+                validated = validator(parsed_obj)
             except (ValueError, json.JSONDecodeError) as exc:
                 last_exc = exc
                 entry["status"] = "invalid_output"
@@ -615,16 +778,39 @@ class OpenToolVLMClient:
 
             entry["status"] = "ok"
             meta = {
-                "model": self.config.model,
+                "model": model_name,
                 "attempts_made": attempt + 1,
                 "format_repairs": attempt,
                 "latency_ms": round(total_latency_ms, 2),
                 "usage": merged_usage,
                 "frame_attached": frame_data_url is not None,
             }
-            return kind, data, meta
+            return validated, meta
 
-        raise ValueError(str(last_exc or "invalid_vlm_output"))
+        raise ValueError(str(last_exc or f"invalid_{role}_output"))
+
+    def decide(
+        self,
+        *,
+        payload: dict[str, Any],
+        frame_data_url: str | None,
+        remaining_timeout_s: float,
+        max_format_repairs: int = 1,
+    ) -> tuple[str, dict[str, Any], dict[str, Any]]:
+        """Legacy single-step helper kept compatible for direct callers."""
+        parsed, meta = self.decide_role(
+            role="open_vlm",
+            system_prompt=OPEN_TOOL_SYSTEM_PROMPT,
+            payload=payload,
+            validator=_parse_open_decision,
+            frame_data_url=frame_data_url,
+            remaining_timeout_s=remaining_timeout_s,
+            max_format_repairs=max_format_repairs,
+            max_tokens=320,
+        )
+        dtype = parsed["type"]
+        data = {k: v for k, v in parsed.items() if k != "type"}
+        return dtype, data, meta
 
     def decompose_task(
         self,
@@ -634,107 +820,22 @@ class OpenToolVLMClient:
         remaining_timeout_s: float,
         max_format_repairs: int = 1,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        """Role 1 (task_decompose): decompose arbitrary RU/EN instruction into ordered subtasks via VLM."""
-        url = f"{self.config.base_url.rstrip('/')}/chat/completions"
-        allowed_attempts = 1 + max(0, max_format_repairs)
-        repair_err: str | None = None
-        total_latency_ms = 0.0
-        merged_usage: dict[str, Any] | None = None
-        last_exc: Exception | None = None
-
+        """Role 1 (decompose): decompose arbitrary RU/EN instruction into ordered subtasks via VLM."""
         visible_objects = [
             {"id": o.get("id"), "kind": o.get("kind")}
             for o in (scene_state.get("objects", []) if isinstance(scene_state, dict) else [])
             if isinstance(o, dict)
         ]
-        user_payload = {"instruction": instruction, "visible_objects": visible_objects}
-
-        for attempt in range(allowed_attempts):
-            if remaining_timeout_s <= 0:
-                raise PlannerTransportError("timeout_exceeded", "episode deadline exceeded before task_decompose call")
-            req_timeout = max(0.001, min(self.config.timeout_s, remaining_timeout_s))
-            user_text = json.dumps(user_payload, ensure_ascii=False)
-            if repair_err is not None:
-                user_text += (
-                    f"\n\nYour previous JSON was invalid ({repair_err}). "
-                    "Return ONLY one valid JSON object matching the exact task_decompose schema."
-                )
-            body = {
-                "model": self.config.model,
-                "temperature": 0.0,
-                "max_tokens": 450,
-                "messages": [
-                    {"role": "system", "content": TASK_DECOMPOSE_SYSTEM_PROMPT},
-                    {"role": "user", "content": user_text},
-                ],
-            }
-            entry: dict[str, Any] = {
-                "role": "task_decompose",
-                "model": self.config.model,
-                "attempt": attempt + 1,
-                "is_repair": attempt > 0,
-                "frame_attached": False,
-                "status": "pending",
-                "latency_ms": 0.0,
-                "usage": None,
-            }
-            self.call_history.append(entry)
-            t0 = time.monotonic()
-            try:
-                raw = self._transport(url, body, self._headers(), req_timeout)
-            except Exception as exc:  # noqa: BLE001
-                entry["status"] = "transport_error"
-                entry["latency_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
-                if isinstance(exc, PlannerTransportError):
-                    raise
-                raise PlannerTransportError("vlm_transport_error", describe_transport_error(exc)) from exc
-
-            elapsed_ms = (time.monotonic() - t0) * 1000.0
-            total_latency_ms += elapsed_ms
-            entry["latency_ms"] = round(elapsed_ms, 2)
-            usage = raw.get("usage") if isinstance(raw, dict) and isinstance(raw.get("usage"), dict) else None
-            entry["usage"] = dict(usage) if usage is not None else None
-            if usage is not None:
-                if merged_usage is None:
-                    merged_usage = dict(usage)
-                else:
-                    for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
-                        if isinstance(usage.get(k), int):
-                            merged_usage[k] = int(merged_usage.get(k, 0)) + int(usage[k])
-                    if isinstance(usage.get("cost"), (int, float)):
-                        merged_usage["cost"] = float(merged_usage.get("cost", 0.0)) + float(usage["cost"])
-            try:
-                choices = raw.get("choices") if isinstance(raw, dict) else None
-                first = choices[0] if isinstance(choices, list) and choices else None
-                msg = first.get("message") if isinstance(first, dict) else None
-                content = msg.get("content") if isinstance(msg, dict) else None
-                if isinstance(content, list):
-                    content = "".join(
-                        p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"
-                    )
-                if not isinstance(content, str) or not content.strip():
-                    raise ValueError("task_decompose response content is empty")
-                parsed = _parse_decompose_json(_extract_json_object(content))
-            except (ValueError, json.JSONDecodeError) as exc:
-                last_exc = exc
-                entry["status"] = "invalid_output"
-                if attempt + 1 < allowed_attempts:
-                    repair_err = str(exc)
-                    continue
-                raise ValueError(str(exc)) from exc
-
-            entry["status"] = "ok"
-            meta = {
-                "model": self.config.model,
-                "attempts_made": attempt + 1,
-                "format_repairs": attempt,
-                "latency_ms": round(total_latency_ms, 2),
-                "usage": merged_usage,
-                "frame_attached": False,
-            }
-            return parsed, meta
-
-        raise ValueError(str(last_exc or "invalid_task_decompose_output"))
+        return self.decide_role(
+            role="decompose",
+            system_prompt=TASK_DECOMPOSE_SYSTEM_PROMPT,
+            payload={"instruction": instruction, "visible_objects": visible_objects},
+            validator=_parse_decompose_json,
+            frame_data_url=None,
+            remaining_timeout_s=remaining_timeout_s,
+            max_format_repairs=max_format_repairs,
+            max_tokens=450,
+        )
 
 
 def run_open_tool_loop(
@@ -909,9 +1010,98 @@ def run_open_tool_loop(
             headline_override="Команда отклонена до запуска (отрицание / запрет действия)",
         )
 
-    # Role 1 (task_decompose): VLM decomposes ANY RU/EN instruction into ordered verifiable subtasks (zero regex parsing).
-    rem_dec = limits.timeout_s - (time.monotonic() - start_mono)
-    _phase("role_task_decompose", 0, "Декомпозиция команды через VLM (Role 1: task_decompose)")
+    def _call_role(
+        role_name: str,
+        *,
+        system_prompt: str,
+        payload: dict[str, Any],
+        validator: Callable[[dict[str, Any]], dict[str, Any]],
+        input_summary: dict[str, Any],
+        subtask_id: str | None = None,
+        attach_frame: bool = False,
+        max_tokens: int = 450,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str | None, str]:
+        _phase(f"role_{role_name}", actions_executed, f"Вызов роли VLM ({role_name})")
+        frame_url = _fetch_frame_url() if attach_frame else None
+        remaining_s = limits.timeout_s - (time.monotonic() - start_mono)
+        model_for_role = client.model_for(role_name) if hasattr(client, "model_for") else client.config.model
+        try:
+            out_obj, meta = client.decide_role(
+                role=role_name,
+                system_prompt=system_prompt,
+                payload=payload,
+                validator=validator,
+                frame_data_url=frame_url,
+                remaining_timeout_s=remaining_s,
+                max_format_repairs=limits.max_format_repairs,
+                max_tokens=max_tokens,
+            )
+        except PlannerTransportError as exc:
+            reason_code = "timeout_exceeded" if exc.code == "timeout_exceeded" else "vlm_transport_error"
+            detail = str(exc).strip()[:200]
+            _emit(
+                {
+                    "run_id": run_id,
+                    "event_type": "role_decision",
+                    "step": actions_executed,
+                    "role": role_name,
+                    "subtask_id": subtask_id,
+                    "status": "failed",
+                    "reason": reason_code,
+                    "model": model_for_role,
+                    "error_code": exc.code,
+                    "error_detail": detail,
+                    "attempts_made": 1,
+                    "format_repairs": 0,
+                    "input_summary": input_summary,
+                    "output": None,
+                }
+            )
+            return None, None, reason_code, detail
+        except Exception as exc:  # noqa: BLE001
+            detail = str(exc).strip()[:180]
+            err_reason = "invalid_goal_parse" if role_name == "decompose" else "invalid_role_output"
+            _emit(
+                {
+                    "run_id": run_id,
+                    "event_type": "role_decision",
+                    "step": actions_executed,
+                    "role": role_name,
+                    "subtask_id": subtask_id,
+                    "status": "failed",
+                    "reason": err_reason,
+                    "model": model_for_role,
+                    "error_code": err_reason,
+                    "error_detail": detail,
+                    "attempts_made": 1,
+                    "format_repairs": 0,
+                    "input_summary": input_summary,
+                    "output": None,
+                }
+            )
+            return None, None, err_reason, detail
+
+        _emit(
+            {
+                "run_id": run_id,
+                "event_type": "role_decision",
+                "step": actions_executed,
+                "role": role_name,
+                "subtask_id": subtask_id,
+                "model": meta["model"],
+                "latency_ms": meta["latency_ms"],
+                "attempts_made": meta["attempts_made"],
+                "format_repairs": meta["format_repairs"],
+                "frame_attached": meta["frame_attached"],
+                "frame_camera": client.config.frame_mode if meta["frame_attached"] else None,
+                "usage": meta["usage"],
+                "input_summary": input_summary,
+                "output": out_obj,
+            }
+        )
+        return out_obj, meta, None, ""
+
+    # Role 1 (decompose): VLM decomposes ANY RU/EN instruction into ordered verifiable subtasks.
     visible_objects_summary = [
         {"id": o.get("id"), "kind": o.get("kind")}
         for o in (current_obs.get("objects", []) if isinstance(current_obs, dict) else [])
@@ -922,94 +1112,41 @@ def run_open_tool_loop(
         "calibrated": bool(current_obs.get("calibrated")) if isinstance(current_obs, dict) else False,
         "visible_objects": visible_objects_summary,
     }
-    try:
-        dec_obj, dec_meta = client.decompose_task(
-            instruction=instruction,
-            scene_state=current_obs,
-            remaining_timeout_s=rem_dec,
-            max_format_repairs=limits.max_format_repairs,
-        )
-    except PlannerTransportError as exc:
-        reason_code = "timeout_exceeded" if exc.code == "timeout_exceeded" else "vlm_transport_error"
-        detail = str(exc).strip()[:200]
-        _emit(
-            {
-                "run_id": run_id,
-                "event_type": "role_decision",
-                "step": 0,
-                "role": "task_decompose",
-                "status": "failed",
-                "reason": reason_code,
-                "model": client.config.model,
-                "error_code": exc.code,
-                "error_detail": detail,
-                "attempts_made": 1,
-                "format_repairs": 0,
-                "input_summary": decompose_input_summary,
-                "output": None,
-            }
-        )
-        return _finish(False, reason_code, f"Сбой API/сети на декомпозиции (task_decompose): {detail}")
-    except Exception as exc:  # noqa: BLE001
-        detail = str(exc).strip()[:180]
-        _emit(
-            {
-                "run_id": run_id,
-                "event_type": "role_decision",
-                "step": 0,
-                "role": "task_decompose",
-                "status": "failed",
-                "reason": "invalid_goal_parse",
-                "model": client.config.model,
-                "error_code": "invalid_goal_parse",
-                "error_detail": detail,
-                "attempts_made": 1,
-                "format_repairs": 0,
-                "input_summary": decompose_input_summary,
-                "output": None,
-            }
-        )
+    dec_obj, _, dec_err, dec_detail = _call_role(
+        "decompose",
+        system_prompt=TASK_DECOMPOSE_SYSTEM_PROMPT,
+        payload={"instruction": instruction, "visible_objects": visible_objects_summary},
+        validator=_parse_decompose_json,
+        input_summary=decompose_input_summary,
+        attach_frame=False,
+        max_tokens=450,
+    )
+    if dec_err is not None or dec_obj is None:
+        if dec_err in {"timeout_exceeded", "vlm_transport_error"}:
+            return _finish(False, dec_err, f"Сбой API/сети на Role 1 (decompose): {dec_detail}")
         return _finish(
             False,
             "invalid_goal_parse",
-            f"Ошибка декомпозиции команды (task_decompose, движения не выполнялись): {detail}",
+            f"Ошибка декомпозиции команды (Role 1 decompose, движения не выполнялись): {dec_detail}",
             verify_payload={
                 "status": "unverified",
                 "goal_satisfied": False,
-                "source": "task_decompose",
-                "detail": detail,
+                "source": "decompose",
+                "detail": dec_detail,
             },
             report_status="stopped",
             headline_override="Ошибка декомпозиции команды (движение остановлено)",
         )
 
-    _emit(
-        {
-            "run_id": run_id,
-            "event_type": "role_decision",
-            "step": 0,
-            "role": "task_decompose",
-            "model": dec_meta["model"],
-            "latency_ms": dec_meta["latency_ms"],
-            "attempts_made": dec_meta["attempts_made"],
-            "format_repairs": dec_meta["format_repairs"],
-            "frame_attached": False,
-            "frame_camera": None,
-            "usage": dec_meta["usage"],
-            "input_summary": decompose_input_summary,
-            "output": dec_obj,
-        }
-    )
-
     if dec_obj["status"] == "negated":
         return _finish(
             False,
             "negated_instruction",
-            f"VLM task_decompose определил запрет действия ({dec_obj.get('reason') or 'negated'}); манипулятор остановлен до движения.",
+            f"Role 1 (decompose) определила запрет действия ({dec_obj.get('reason') or 'negated'}); манипулятор остановлен до движения.",
             verify_payload={
                 "status": "unsatisfied",
                 "goal_satisfied": False,
-                "source": "task_decompose",
+                "source": "decompose",
                 "detail": "Команда содержит отрицание/запрет действия; движения не выполнялись.",
             },
             report_status="stopped",
@@ -1021,11 +1158,11 @@ def run_open_tool_loop(
         return _finish(
             False,
             "goal_confirmation_required",
-            f"VLM task_decompose запросил уточнение ({dec_obj['status']}: {reason_txt}). Движения не выполнялись.",
+            f"Role 1 (decompose) запросила уточнение ({dec_obj['status']}: {reason_txt}). Движения не выполнялись.",
             verify_payload={
                 "status": "unverified",
                 "goal_satisfied": False,
-                "source": "task_decompose",
+                "source": "decompose",
                 "decompose_status": dec_obj["status"],
                 "detail": f"Требуется уточнение цели до движения ({reason_txt}).",
             },
@@ -1084,18 +1221,23 @@ def run_open_tool_loop(
             "run_id": run_id,
             "event_type": "plan_created",
             "step": 0,
-            "plan": _build_plan_payload("active", f"{len(subtasks)} подзадач(и) от VLM task_decompose"),
+            "plan": _build_plan_payload("active", f"{len(subtasks)} подзадач(и) от Role 1 (decompose)"),
         }
     )
 
     _PLACEMENT_TOOLS = frozenset({"place", "place_left", "place_center", "place_right", "stack_cube"})
     completed_subtasks: list[dict[str, Any]] = []
+    recovery_events_log: list[str] = []
+    tool_replans_by_subtask: dict[str, int] = {}
+    uncertain_rechecks_used = 0
+    task_replans_used = 0
+    allowed_tools_payload = [spec.to_dict() for spec in allowed_map.values()]
 
-    # Outer loop: execute each VLM-decomposed subtask in order with independent physical RGB verification.
-    for st_idx, active_st in enumerate(subtasks):
+    def _run_inner_subtask(st_idx: int) -> tuple[str, str, str, dict[str, Any] | None]:
+        nonlocal actions_executed, pick_attempts, uncertain_rechecks_used
+        active_st = subtasks[st_idx]
         st_id = str(active_st["subtask_id"])
         st_goal = parsed_goals[st_idx]
-        is_last_subtask = st_idx == (len(subtasks) - 1)
         subtask_statuses[st_idx] = "running"
         _emit(
             {
@@ -1106,221 +1248,79 @@ def run_open_tool_loop(
             }
         )
 
-        subtask_done = False
-        while not subtask_done:
-            remaining_s = limits.timeout_s - (time.monotonic() - start_mono)
-            if remaining_s <= 0:
-                return _finish(False, "timeout_exceeded")
+        tool_queue: list[dict[str, Any]] = []
+        replan_reason: str | None = None
+        last_plan_meta: dict[str, Any] = {"latency_ms": 0.0}
+
+        while True:
+            if limits.timeout_s - (time.monotonic() - start_mono) <= 0:
+                return "stop", "timeout_exceeded", "Превышен общий лимит времени эпизода.", None
             if actions_executed >= limits.max_actions:
-                return _finish(False, "action_budget_exhausted", f"Исчерпан лимит шагов ({limits.max_actions}).")
+                return "stop", "action_budget_exhausted", f"Исчерпан лимит шагов ({limits.max_actions}).", None
 
-            _phase("planning", actions_executed + 1, f"Выбор шага VLM для {st_id} ({st_goal[0]} → {st_goal[1]})")
-            frame_url = _fetch_frame_url()
-            remaining_subtasks = subtasks[st_idx + 1 :]
-            payload = {
-                "instruction": instruction,
-                "active_subtask": active_st,
-                "completed_subtasks": completed_subtasks,
-                "remaining_subtasks": remaining_subtasks,
-                "obs_seq": obs_seq,
-                "scene_state": current_obs,
-                "recent_steps": recent_steps[-6:],
-                "budgets": {
-                    "remaining_actions": limits.max_actions - actions_executed,
-                    "remaining_pick_attempts": max(0, limits.max_pick_attempts - pick_attempts),
-                },
-                "allowed_tools": [spec.to_dict() for spec in allowed_map.values()],
-            }
-            step_input_summary = {
-                "instruction": instruction,
-                "active_subtask": active_st,
-                "completed_subtasks": [s["subtask_id"] for s in completed_subtasks],
-                "remaining_subtasks": [s["subtask_id"] for s in remaining_subtasks],
-                "obs_seq": obs_seq,
-                "budgets": payload["budgets"],
-                "allowed_tools_count": len(allowed_map),
-                "recent_steps_count": len(payload["recent_steps"]),
-            }
-            try:
-                kind, decision, meta = client.decide(
-                    payload=payload,
-                    frame_data_url=frame_url,
-                    remaining_timeout_s=remaining_s,
-                    max_format_repairs=limits.max_format_repairs,
-                )
-            except PlannerTransportError as exc:
-                reason_code = "timeout_exceeded" if exc.code == "timeout_exceeded" else "vlm_transport_error"
-                detail = str(exc).strip()[:200]
-                _emit(
-                    {
-                        "run_id": run_id,
-                        "event_type": "role_decision",
-                        "step": actions_executed,
-                        "role": "open_vlm",
-                        "subtask_id": st_id,
-                        "status": "failed",
-                        "reason": reason_code,
-                        "model": client.config.model,
-                        "error_code": exc.code,
-                        "error_detail": detail,
-                        "attempts_made": 1,
-                        "format_repairs": 0,
-                        "input_summary": step_input_summary,
-                        "output": None,
-                    }
-                )
-                return _finish(False, reason_code, f"Сбой API/сети: {detail}")
-            except Exception as exc:  # noqa: BLE001
-                _emit(
-                    {
-                        "run_id": run_id,
-                        "event_type": "role_decision",
-                        "step": actions_executed,
-                        "role": "open_vlm",
-                        "subtask_id": st_id,
-                        "status": "failed",
-                        "reason": "invalid_role_output",
-                        "model": client.config.model,
-                        "error_code": "invalid_vlm_output",
-                        "error_detail": str(exc)[:180],
-                        "attempts_made": 1,
-                        "format_repairs": 0,
-                        "input_summary": step_input_summary,
-                        "output": None,
-                    }
-                )
-                return _finish(False, "invalid_role_output", f"Невалидный ответ VLM: {str(exc)[:160]}")
+            if not tool_queue:
+                if replan_reason is not None:
+                    used_tp = tool_replans_by_subtask.get(st_id, 0)
+                    if used_tp >= limits.max_tool_replans_per_subtask:
+                        return "stop", "tool_replan_budget_exhausted", f"Исчерпан лимит перепланирований для {st_id}.", None
+                    tool_replans_by_subtask[st_id] = used_tp + 1
 
-            _emit(
-                {
-                    "run_id": run_id,
-                    "event_type": "role_decision",
-                    "step": actions_executed,
-                    "role": "open_vlm",
-                    "subtask_id": st_id,
-                    "model": meta["model"],
-                    "latency_ms": meta["latency_ms"],
-                    "attempts_made": meta["attempts_made"],
-                    "format_repairs": meta["format_repairs"],
-                    "frame_attached": meta["frame_attached"],
-                    "frame_camera": client.config.frame_mode if meta["frame_attached"] else None,
-                    "usage": meta["usage"],
-                    "input_summary": step_input_summary,
-                    "output": {"type": kind, **decision},
+                _phase("planning", actions_executed + 1, f"Role 2 (tool_plan) для {st_id}")
+                remaining_subtasks = subtasks[st_idx + 1 :]
+                tp_payload = {
+                    "instruction": instruction,
+                    "active_subtask": active_st,
+                    "completed_subtasks": completed_subtasks,
+                    "remaining_subtasks": remaining_subtasks,
+                    "obs_seq": obs_seq,
+                    "replan_reason": replan_reason,
+                    "scene_state": current_obs,
+                    "recent_steps": recent_steps[-6:],
+                    "budgets": {
+                        "remaining_actions": limits.max_actions - actions_executed,
+                        "remaining_pick_attempts": max(0, limits.max_pick_attempts - pick_attempts),
+                    },
+                    "allowed_tools": allowed_tools_payload,
                 }
-            )
-
-            if kind == "finish":
-                model_summary = str(decision.get("summary") or "").strip()
-                if not bool(decision["success"]):
-                    subtask_statuses[st_idx] = "failed"
-                    _emit(
-                        {
-                            "run_id": run_id,
-                            "event_type": "plan_updated",
-                            "step": actions_executed,
-                            "plan": _build_plan_payload("aborted", f"Остановлено на {st_id}"),
-                        }
-                    )
-                    return _finish(
-                        False,
-                        str(decision["reason"]),
-                        model_summary,
-                        verify_payload={
-                            "status": "unsatisfied",
-                            "goal_satisfied": False,
-                            "model_claimed_success": False,
-                            "source": "model_stop",
-                        },
-                    )
-                _phase("post_verify", actions_executed, f"Независимая проверка {st_id} на свежем состоянии")
-                fresh_obs = _refresh_obs()
-                if is_last_subtask:
-                    verified_ok, ver_reason, ver_info = _verify_open_tool_finish(
-                        instruction=instruction,
-                        plugin=plugin,
-                        allowed_map=all_specs_map,
-                        actions_executed=actions_executed,
-                        fresh_obs=fresh_obs,
-                        goals_override=final_verify_goals,
-                    )
-                else:
-                    verified_ok, ver_reason, ver_info = _verify_open_tool_finish(
-                        instruction=instruction,
-                        plugin=plugin,
-                        allowed_map=all_specs_map,
-                        actions_executed=actions_executed,
-                        fresh_obs=fresh_obs,
-                        goal_override=st_goal,
-                    )
-                _emit(
-                    {
-                        "run_id": run_id,
-                        "event_type": "verify_check",
-                        "step": actions_executed,
-                        "subtask_id": st_id,
-                        "obs_seq": obs_seq,
-                        "verify": ver_info,
-                    }
+                tp_summary = {
+                    "active_subtask": active_st,
+                    "obs_seq": obs_seq,
+                    "replan_reason": replan_reason,
+                    "budgets": tp_payload["budgets"],
+                    "allowed_tools_count": len(allowed_tools_payload),
+                }
+                tp_obj, tp_meta, tp_err, tp_detail = _call_role(
+                    "tool_plan",
+                    system_prompt=ARUCO_TOOL_PLAN_PROMPT,
+                    payload=tp_payload,
+                    validator=_parse_aruco_tool_plan,
+                    input_summary=tp_summary,
+                    subtask_id=st_id,
+                    attach_frame=True,
+                    max_tokens=500,
                 )
-                if verified_ok:
-                    subtask_statuses[st_idx] = "completed"
-                    completed_subtasks.append(active_st)
-                    subtask_done = True
-                    if is_last_subtask:
-                        _emit(
-                            {
-                                "run_id": run_id,
-                                "event_type": "plan_updated",
-                                "step": actions_executed,
-                                "plan": _build_plan_payload("completed", "Все подзадачи подтверждены"),
-                            }
-                        )
-                        return _finish(
-                            True,
-                            ver_reason,
-                            model_summary or f"Независимая проверка подтвердила: {ver_info.get('detail', 'ok')}.",
-                            verify_payload=ver_info,
-                        )
-                    _emit(
-                        {
-                            "run_id": run_id,
-                            "event_type": "plan_updated",
-                            "step": actions_executed,
-                            "plan": _build_plan_payload("active", f"{st_id} подтверждена; переход к следующей подзадаче"),
-                        }
-                    )
-                    break
+                if tp_err is not None or tp_obj is None:
+                    return "stop", tp_err or "invalid_role_output", f"Ошибка Role 2 (tool_plan): {tp_detail}", None
+                assert tp_meta is not None
+                last_plan_meta = tp_meta
+                if tp_obj["subtask_id"] != st_id:
+                    return "stop", "stale_tool_plan", f"Role 2 (tool_plan) вернула subtask_id={tp_obj['subtask_id']} вместо {st_id}.", None
+                if tp_obj["status"] == "stop":
+                    return "stop", sanitize_code(tp_obj["reason"], "planner_stopped"), f"Role 2 (tool_plan) остановила {st_id}: {tp_obj['reason']}", None
+                tool_queue = list(tp_obj["steps"])
+                replan_reason = None
 
-                detail = str(ver_info.get("detail") or "Итог не подтверждён.")
-                expl = f"Модель сообщила о завершении ({model_summary or decision['reason']}), но независимая проверка не подтвердила результат: {detail}"
-                subtask_statuses[st_idx] = "failed"
-                _emit(
-                    {
-                        "run_id": run_id,
-                        "event_type": "plan_updated",
-                        "step": actions_executed,
-                        "plan": _build_plan_payload("aborted", f"Не подтверждено на {st_id}"),
-                    }
-                )
-                return _finish(
-                    False,
-                    ver_reason,
-                    expl,
-                    verify_payload=ver_info,
-                    report_status="stopped",
-                    headline_override="Модель сообщила о завершении, но итог не подтверждён",
-                )
-
-            tool_name = str(decision["tool"])
-            tool_args = dict(decision["arguments"])
+            planned = tool_queue.pop(0)
+            tool_name = str(planned["tool"])
+            tool_args = dict(planned["arguments"])
             if tool_name in {"pick", "grip"} and pick_attempts >= limits.max_pick_attempts:
-                return _finish(False, "pick_budget_exhausted", f"Исчерпан лимит попыток захвата ({limits.max_pick_attempts}).")
+                return "stop", "pick_budget_exhausted", f"Исчерпан лимит попыток захвата ({limits.max_pick_attempts}).", None
 
             _phase("validating", actions_executed + 1, f"Проверка схемы {tool_name}")
             try:
                 validate_tool_call(ToolCall(tool=tool_name, arguments=tool_args), allowed_map)
             except ToolValidationError as exc:
+                tool_queue.clear()
                 recent_steps.append(
                     {
                         "step": actions_executed + 1,
@@ -1345,10 +1345,12 @@ def run_open_tool_loop(
                     }
                 )
                 actions_executed += 1
+                replan_reason = f"invalid_arguments: {exc.code}"
                 continue
 
             step_num = actions_executed + 1
             in_obs_seq = obs_seq
+            pre_obs = current_obs
             _phase("executing", step_num, f"Выполнение {tool_name} в MuJoCo ({st_id})", tool_call={"tool": tool_name, "arguments": tool_args})
             t_exec = time.monotonic()
             res = plugin.invoke_tool(tool_name, tool_args)
@@ -1361,7 +1363,6 @@ def run_open_tool_loop(
 
             _phase("post_observe", step_num, "Обновление наблюдения после шага")
             fresh_step_obs = _refresh_obs()
-
             err_dict = res.error.to_dict() if res.error is not None else None
             recent_steps.append(
                 {
@@ -1386,15 +1387,119 @@ def run_open_tool_loop(
                     "tool_call": {"tool": tool_name, "arguments": tool_args},
                     "status": res.status,
                     "error": err_dict,
-                    "planning_ms": meta["latency_ms"],
+                    "planning_ms": last_plan_meta.get("latency_ms", 0.0),
                     "execution_ms": exec_ms,
                     "observation": current_obs,
                 }
             )
 
-            # After any successful placement tool, independently verify the active subtask on fresh state.
-            if res.success and tool_name in _PLACEMENT_TOOLS and fresh_step_obs is not None:
-                _phase("post_verify", step_num, f"Независимая RGB-проверка подзадачи {st_id}")
+            if tool_name in {"pick", "grip"} and not res.success and pick_attempts >= limits.max_pick_attempts:
+                return "stop", "pick_budget_exhausted", f"Исчерпан лимит попыток захвата ({limits.max_pick_attempts}).", None
+
+            # Role 3 (step_verify): Post-action visual & telemetry verification.
+            sv_payload = {
+                "active_subtask": active_st,
+                "executed_call": {"tool": tool_name, "arguments": tool_args, "rationale": planned.get("rationale", "")},
+                "plugin_result": {"success": res.success, "status": res.status, "output": res.output, "error": err_dict},
+                "state_before": pre_obs,
+                "state_after": current_obs,
+            }
+            sv_summary = {
+                "step": step_num,
+                "tool": tool_name,
+                "arguments": tool_args,
+                "plugin_success": res.success,
+                "input_obs_seq": in_obs_seq,
+                "output_obs_seq": obs_seq,
+            }
+            sv_obj, _, sv_err, sv_detail = _call_role(
+                "step_verify",
+                system_prompt=ARUCO_STEP_VERIFY_PROMPT,
+                payload=sv_payload,
+                validator=_parse_step_verify_json,
+                input_summary=sv_summary,
+                subtask_id=st_id,
+                attach_frame=True,
+                max_tokens=320,
+            )
+            if sv_err is not None or sv_obj is None:
+                return "stop", sv_err or "invalid_role_output", f"Ошибка Role 3 (step_verify): {sv_detail}", None
+
+            if not res.success:
+                effective_step_status = "failed"
+            elif sv_obj["status"] == "uncertain":
+                if uncertain_rechecks_used >= limits.max_uncertain_rechecks:
+                    effective_step_status = "failed"
+                else:
+                    uncertain_rechecks_used += 1
+                    fresh_step_obs = _refresh_obs()
+                    sv_payload["state_after"] = current_obs
+                    sv2_obj, _, sv2_err, sv2_detail = _call_role(
+                        "step_verify",
+                        system_prompt=ARUCO_STEP_VERIFY_PROMPT,
+                        payload=sv_payload,
+                        validator=_parse_step_verify_json,
+                        input_summary={**sv_summary, "recheck": True, "obs_seq": obs_seq},
+                        subtask_id=st_id,
+                        attach_frame=True,
+                        max_tokens=320,
+                    )
+                    if sv2_err is not None or sv2_obj is None:
+                        return "stop", sv2_err or "invalid_role_output", f"Ошибка повторной Role 3 (step_verify): {sv2_detail}", None
+                    sv_obj = sv2_obj
+                    effective_step_status = "passed" if sv2_obj["status"] == "passed" else "failed"
+            else:
+                effective_step_status = sv_obj["status"]
+
+            # Role 4 (recovery): Bounded failure recovery advisor when step failed.
+            if effective_step_status == "failed":
+                tool_queue.clear()
+                err_code = (err_dict or {}).get("code") or sanitize_code(sv_obj.get("reason_code"), "step_failed")
+                retryable = bool((err_dict or {}).get("retryable", False))
+                rec_payload = {
+                    "active_subtask": active_st,
+                    "obs_seq": obs_seq,
+                    "error_code": err_code,
+                    "retryable": retryable,
+                    "failed_call": {"tool": tool_name, "arguments": tool_args},
+                    "step_assessment": sv_obj,
+                    "state_after": current_obs,
+                    "remaining_actions": max(0, limits.max_actions - actions_executed),
+                    "remaining_pick_attempts": max(0, limits.max_pick_attempts - pick_attempts),
+                }
+                rec_summary = {
+                    "step": step_num,
+                    "failed_tool": tool_name,
+                    "error_code": err_code,
+                    "retryable": retryable,
+                    "remaining_actions": rec_payload["remaining_actions"],
+                    "remaining_pick_attempts": rec_payload["remaining_pick_attempts"],
+                }
+                _phase("analyzing", step_num, f"Role 4 (recovery) после сбоя {err_code}")
+                rec_obj, _, rec_err, rec_detail = _call_role(
+                    "recovery",
+                    system_prompt=ARUCO_RECOVERY_PROMPT,
+                    payload=rec_payload,
+                    validator=_parse_recovery_json,
+                    input_summary=rec_summary,
+                    subtask_id=st_id,
+                    attach_frame=False,
+                    max_tokens=260,
+                )
+                if rec_err is not None or rec_obj is None:
+                    return "stop", rec_err or "invalid_role_output", f"Ошибка Role 4 (recovery): {rec_detail}", None
+                recovery_events_log.append(f"{step_num}:{err_code}->{rec_obj['action']}({rec_obj.get('suggested_tool_hint')})")
+                if rec_obj["action"] == "stop":
+                    return "stop", sanitize_code(rec_obj["reason_code"], "recovery_stopped"), f"Role 4 (recovery) остановила выполнение ({rec_obj['reason_code']}).", None
+                if rec_obj["action"] == "escalate":
+                    return "escalate", sanitize_code(rec_obj["reason_code"], "subtask_escalated"), f"Role 4 эскалировала подзадачу {st_id}.", None
+                hint = f" hint={rec_obj['suggested_tool_hint']}" if rec_obj.get("suggested_tool_hint") else ""
+                replan_reason = f"{err_code}: {rec_obj['reason_code']}{hint}"
+                continue
+
+            # Role 6 (subtask_verify): Verify subtask completion after placement or queue end.
+            if not tool_queue or tool_name in _PLACEMENT_TOOLS:
+                _phase("post_verify", step_num, f"Независимая RGB-проверка {st_id} + Role 6 (subtask_verify)")
                 sub_ok, _, sub_info = _verify_open_tool_finish(
                     instruction=instruction,
                     plugin=plugin,
@@ -1403,82 +1508,244 @@ def run_open_tool_loop(
                     fresh_obs=fresh_step_obs,
                     goal_override=st_goal,
                 )
+                sv6_payload = {
+                    "active_subtask": active_st,
+                    "obs_seq": obs_seq,
+                    "independent_verify": sub_info,
+                    "scene_state": current_obs,
+                    "remaining_actions": max(0, limits.max_actions - actions_executed),
+                }
+                sv6_summary = {
+                    "subtask_id": st_id,
+                    "obs_seq": obs_seq,
+                    "independent_goal_satisfied": bool(sub_info.get("goal_satisfied")),
+                    "source": sub_info.get("source"),
+                    "remaining_actions": sv6_payload["remaining_actions"],
+                }
+                sv6_obj, _, sv6_err, sv6_detail = _call_role(
+                    "subtask_verify",
+                    system_prompt=ARUCO_SUBTASK_VERIFY_PROMPT,
+                    payload=sv6_payload,
+                    validator=_parse_subtask_verify_json,
+                    input_summary=sv6_summary,
+                    subtask_id=st_id,
+                    attach_frame=False,
+                    max_tokens=260,
+                )
+                if sv6_err is not None or sv6_obj is None:
+                    return "stop", sv6_err or "invalid_role_output", f"Ошибка Role 6 (subtask_verify): {sv6_detail}", sub_info
+
+                _emit(
+                    {
+                        "run_id": run_id,
+                        "event_type": "verify_check",
+                        "step": actions_executed,
+                        "subtask_id": st_id,
+                        "obs_seq": obs_seq,
+                        "verify": sub_info,
+                    }
+                )
                 if sub_ok:
+                    tool_queue.clear()
                     subtask_statuses[st_idx] = "completed"
-                    completed_subtasks.append(active_st)
-                    subtask_done = True
-                    if is_last_subtask:
-                        if len(final_verify_goals) >= 2:
-                            fin_ok, fin_reason, fin_info = _verify_open_tool_finish(
-                                instruction=instruction,
-                                plugin=plugin,
-                                allowed_map=all_specs_map,
-                                actions_executed=actions_executed,
-                                fresh_obs=fresh_step_obs,
-                                goals_override=final_verify_goals,
-                            )
-                        elif final_verify_goals == [st_goal]:
-                            fin_ok, fin_reason, fin_info = True, "goal_satisfied", sub_info
-                        else:
-                            fin_ok, fin_reason, fin_info = _verify_open_tool_finish(
-                                instruction=instruction,
-                                plugin=plugin,
-                                allowed_map=all_specs_map,
-                                actions_executed=actions_executed,
-                                fresh_obs=fresh_step_obs,
-                                goals_override=final_verify_goals,
-                            )
-                        _emit(
-                            {
-                                "run_id": run_id,
-                                "event_type": "verify_check",
-                                "step": actions_executed,
-                                "subtask_id": st_id,
-                                "obs_seq": obs_seq,
-                                "verify": fin_info,
-                            }
-                        )
-                        if fin_ok:
-                            _emit(
-                                {
-                                    "run_id": run_id,
-                                    "event_type": "plan_updated",
-                                    "step": actions_executed,
-                                    "plan": _build_plan_payload("completed", "Все подзадачи подтверждены"),
-                                }
-                            )
-                            return _finish(
-                                True,
-                                fin_reason,
-                                f"Все подзадачи ({len(parsed_goals)}) независимо подтверждены: {fin_info.get('detail', 'ok')}.",
-                                verify_payload=fin_info,
-                            )
-                        # Earlier subtask was disturbed during last subtask; stay in loop or let VLM react.
-                        subtask_statuses[st_idx] = "running"
-                        completed_subtasks.pop()
-                        subtask_done = False
-                    else:
-                        _emit(
-                            {
-                                "run_id": run_id,
-                                "event_type": "verify_check",
-                                "step": actions_executed,
-                                "subtask_id": st_id,
-                                "obs_seq": obs_seq,
-                                "verify": sub_info,
-                            }
-                        )
-                        _emit(
-                            {
-                                "run_id": run_id,
-                                "event_type": "plan_updated",
-                                "step": actions_executed,
-                                "plan": _build_plan_payload("active", f"{st_id} подтверждена; переход к следующей подзадаче"),
-                            }
-                        )
-                        break
+                    if active_st not in completed_subtasks:
+                        completed_subtasks.append(active_st)
+                    return "complete", "subtask_verified", "", sub_info
 
-            if tool_name in {"pick", "grip"} and not res.success and pick_attempts >= limits.max_pick_attempts:
-                return _finish(False, "pick_budget_exhausted", f"Исчерпан лимит попыток захвата ({limits.max_pick_attempts}).")
+                # Controller gate: never accept Role 6 complete unless physical RGB verify passed!
+                if sv6_obj["decision"] == "complete":
+                    subtask_statuses[st_idx] = "failed"
+                    return (
+                        "stop",
+                        "unverified_finish",
+                        f"Role 6 (subtask_verify) сообщила complete для {st_id}, но независимая проверка не подтвердила: {sub_info.get('detail')}",
+                        sub_info,
+                    )
+                if sv6_obj["decision"] == "escalate":
+                    return "escalate", sanitize_code(sv6_obj["reason_code"], "subtask_escalated"), str(sv6_obj.get("unmet_condition") or ""), sub_info
+                tool_queue.clear()
+                replan_reason = sv6_obj.get("unmet_condition") or sv6_obj["reason_code"]
 
-    return _finish(False, "stopped", "Цикл выполнения завершён без подтверждения всех подзадач.")
+    # Outer loop: run pending subtasks + outer physical verify + Role 5 (mission_verify) with bounded replan.
+    pending_indices = list(range(len(subtasks)))
+    while True:
+        escalated_reason: str | None = None
+        while pending_indices:
+            idx_cur = pending_indices[0]
+            st_status, st_reason, st_msg, st_verify = _run_inner_subtask(idx_cur)
+            if st_status == "stop":
+                subtask_statuses[idx_cur] = "failed"
+                _emit(
+                    {
+                        "run_id": run_id,
+                        "event_type": "plan_updated",
+                        "step": actions_executed,
+                        "plan": _build_plan_payload("aborted", st_msg or f"Остановлено ({st_reason})"),
+                    }
+                )
+                return _finish(
+                    False,
+                    st_reason,
+                    st_msg,
+                    verify_payload=st_verify,
+                    report_status="stopped" if st_reason == "unverified_finish" else None,
+                    headline_override=(
+                        "Модель сообщила о завершении, но итог не подтверждён"
+                        if st_reason == "unverified_finish"
+                        else None
+                    ),
+                )
+            if st_status == "escalate":
+                escalated_reason = st_reason
+                break
+            pending_indices.pop(0)
+            if pending_indices:
+                _emit(
+                    {
+                        "run_id": run_id,
+                        "event_type": "plan_updated",
+                        "step": actions_executed,
+                        "plan": _build_plan_payload("active", f"{subtasks[idx_cur]['subtask_id']} подтверждена; переход к следующей подзадаче"),
+                    }
+                )
+
+        # Outer fresh observe + full independent mission verify across all final goals.
+        _phase("post_verify", actions_executed, "Внешняя проверка миссии + Role 5 (mission_verify)")
+        fresh_outer_obs = _refresh_obs()
+        mission_ok, mission_ver_reason, mission_ver_info = _verify_open_tool_finish(
+            instruction=instruction,
+            plugin=plugin,
+            allowed_map=all_specs_map,
+            actions_executed=actions_executed,
+            fresh_obs=fresh_outer_obs,
+            goals_override=final_verify_goals,
+        )
+        _emit(
+            {
+                "run_id": run_id,
+                "event_type": "verify_check",
+                "step": actions_executed,
+                "obs_seq": obs_seq,
+                "verify": mission_ver_info,
+            }
+        )
+
+        unsatisfied_indices: list[int] = []
+        if not mission_ok:
+            if len(final_verify_goals) >= 2 and isinstance(mission_ver_info.get("subtask_verifications"), list):
+                obj_to_indices: dict[str, list[int]] = {}
+                for idx_i, (obj_g, _) in enumerate(parsed_goals):
+                    obj_to_indices.setdefault(obj_g, []).append(idx_i)
+                for (obj_f, _), sub_v in zip(final_verify_goals, mission_ver_info["subtask_verifications"]):
+                    if not sub_v.get("goal_satisfied"):
+                        unsatisfied_indices.extend(obj_to_indices.get(obj_f, []))
+            if not unsatisfied_indices:
+                unsatisfied_indices = [i for i, st_s in enumerate(subtask_statuses) if st_s != "completed"] or list(range(len(subtasks)))
+
+        confirmed_ids = [subtasks[i]["subtask_id"] for i in range(len(subtasks)) if i not in unsatisfied_indices]
+        pending_ids = [subtasks[i]["subtask_id"] for i in unsatisfied_indices]
+
+        mv_payload = {
+            "instruction": instruction,
+            "obs_seq": obs_seq,
+            "confirmed_subtasks": confirmed_ids,
+            "pending_subtasks": pending_ids,
+            "final_scene_state": current_obs,
+            "mission_verify_summary": mission_ver_info,
+            "remaining_actions": max(0, limits.max_actions - actions_executed),
+            "remaining_task_replans": max(0, limits.max_task_replans - task_replans_used),
+            "escalation_reason": escalated_reason,
+        }
+        mv_summary = {
+            "obs_seq": obs_seq,
+            "confirmed_subtasks": confirmed_ids,
+            "pending_subtasks": pending_ids,
+            "mission_goal_satisfied": mission_ok,
+            "remaining_actions": mv_payload["remaining_actions"],
+            "remaining_task_replans": mv_payload["remaining_task_replans"],
+            "escalation_reason": escalated_reason,
+        }
+        mv_obj, _, mv_err, mv_detail = _call_role(
+            "mission_verify",
+            system_prompt=ARUCO_MISSION_VERIFY_PROMPT,
+            payload=mv_payload,
+            validator=_parse_mission_verify_json,
+            input_summary=mv_summary,
+            attach_frame=False,
+            max_tokens=320,
+        )
+        if mv_err is not None or mv_obj is None:
+            return _finish(False, mv_err or "invalid_role_output", f"Ошибка Role 5 (mission_verify): {mv_detail}", verify_payload=mission_ver_info)
+
+        if mission_ok:
+            _emit(
+                {
+                    "run_id": run_id,
+                    "event_type": "plan_updated",
+                    "step": actions_executed,
+                    "plan": _build_plan_payload("completed", "Все подзадачи независимо подтверждены"),
+                }
+            )
+            return _finish(
+                True,
+                "goal_satisfied",
+                mv_obj.get("summary") or f"Все подзадачи ({len(parsed_goals)}) независимо подтверждены.",
+                verify_payload=mission_ver_info,
+            )
+
+        # Controller gate: never accept Role 5 complete unless independent mission verify passed!
+        if mv_obj["decision"] == "complete":
+            _emit(
+                {
+                    "run_id": run_id,
+                    "event_type": "plan_updated",
+                    "step": actions_executed,
+                    "plan": _build_plan_payload("aborted", "Независимая проверка не подтвердила завершение"),
+                }
+            )
+            return _finish(
+                False,
+                "unverified_finish",
+                f"Role 5 (mission_verify) сообщила о завершении, но независимая проверка не подтвердила итог: {mission_ver_info.get('detail')}",
+                verify_payload=mission_ver_info,
+                report_status="stopped",
+                headline_override="Модель сообщила о завершении, но итог не подтверждён",
+            )
+
+        if (
+            mv_obj["decision"] == "replan_task"
+            and unsatisfied_indices
+            and escalated_reason is None
+            and task_replans_used < limits.max_task_replans
+            and actions_executed < limits.max_actions
+        ):
+            task_replans_used += 1
+            plan_version += 1
+            for u_i in unsatisfied_indices:
+                subtask_statuses[u_i] = "pending"
+            pending_indices = sorted(set(unsatisfied_indices))
+            _emit(
+                {
+                    "run_id": run_id,
+                    "event_type": "plan_updated",
+                    "step": actions_executed,
+                    "plan": _build_plan_payload("replanned", f"Внешнее перепланирование #{task_replans_used}: {pending_ids}"),
+                }
+            )
+            continue
+
+        _emit(
+            {
+                "run_id": run_id,
+                "event_type": "plan_updated",
+                "step": actions_executed,
+                "plan": _build_plan_payload("aborted", mv_obj.get("summary") or mv_obj["reason_code"]),
+            }
+        )
+        return _finish(
+            False,
+            sanitize_code(mv_obj["reason_code"], "unverified_finish"),
+            mv_obj.get("summary") or str(mission_ver_info.get("detail") or "Задача не подтверждена."),
+            verify_payload=mission_ver_info,
+            report_status="stopped",
+        )

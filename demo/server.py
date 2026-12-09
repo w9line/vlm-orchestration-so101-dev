@@ -504,6 +504,22 @@ class DemoSessionManager:
             raise ValueError("vlm_model must be a string")
         runtime_model = raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else None
 
+        raw_role_models = payload.get("role_models")
+        role_models: dict[str, str] = {}
+        if raw_role_models is not None:
+            if not isinstance(raw_role_models, dict):
+                raise ValueError("role_models must be an object mapping role name to model id")
+            for rk, rv in raw_role_models.items():
+                if rk not in ALL_ROLES:
+                    raise ValueError(f"role_models contains unknown role: {rk!r}")
+                if rv is None:
+                    continue
+                if not isinstance(rv, str):
+                    raise ValueError(f"role_models[{rk!r}] must be a string")
+                trimmed = rv.strip()
+                if trimmed:
+                    role_models[rk] = trimmed
+
         is_vlm_mode = planner_mode in {"vlm", "vlm_roles", "vlm_open_tools"}
         resolved_vlm_cfg: VLMConfig | None = None
         if is_vlm_mode and self._planner_factory is None:
@@ -538,6 +554,7 @@ class DemoSessionManager:
                 if resolved_vlm_cfg is not None
                 else (runtime_model or os.getenv("ROUTERAI_MODEL") or os.getenv("MTR_MODEL") or DEFAULT_ROUTERAI_MODEL)
             ),
+            "role_models": role_models,
             "vlm_base_url": (
                 resolved_vlm_cfg.base_url
                 if resolved_vlm_cfg is not None
@@ -673,7 +690,7 @@ class DemoSessionManager:
                             "playback_speed": speed,
                             "goal": None,
                             "reason": "open_tool_mode",
-                            "explanation": "Открытый режим VLM: модель напрямую выбирает инструменты симулятора без ограничения left/center/right.",
+                            "explanation": "6-ролевая архитектура VLM (decompose → tool_plan → step_verify → recovery → subtask_verify → mission_verify) на ArUco Tools.",
                             "candidates": [],
                             "observation": _compact_scene_state(obs_res.output),
                             "frame_seq": seq0,
@@ -684,7 +701,7 @@ class DemoSessionManager:
                         ot_client = self._planner_factory("vlm_open_tools", params["frame_mode"], plugin)
                     else:
                         assert resolved_vlm_cfg is not None
-                        ot_client = OpenToolVLMClient(resolved_vlm_cfg)
+                        ot_client = OpenToolVLMClient(resolved_vlm_cfg, role_models=params.get("role_models") or None)
 
                     ot_limits = OpenToolLimits(
                         max_actions=params["max_actions"],
@@ -753,7 +770,7 @@ class DemoSessionManager:
                             role: RoleRoute(
                                 role=role,
                                 base_url=resolved_vlm_cfg.base_url,
-                                model=resolved_vlm_cfg.model,
+                                model=(params.get("role_models") or {}).get(role) or resolved_vlm_cfg.model,
                                 api_key=resolved_vlm_cfg.api_key,
                                 auth_mode=resolved_vlm_cfg.auth_mode,
                                 frame_mode=params["frame_mode"] if role == "step_verify" else "none",
