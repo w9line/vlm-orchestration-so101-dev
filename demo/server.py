@@ -21,7 +21,12 @@ from orchestrator.contracts import PINNED_ORACLE_BACKEND_SHA, RunLimits
 from plugins.aruco_tools import get_aruco_tools_sha
 from orchestrator.goal_resolver import resolve_goal_from_observation
 from orchestrator.loop import run as run_orchestrator_loop
-from orchestrator.open_tool_loop import OpenToolLimits, OpenToolVLMClient, run_open_tool_loop
+from orchestrator.open_tool_loop import (
+    DEFAULT_ARUCO_ROLE_MODELS,
+    OpenToolLimits,
+    OpenToolVLMClient,
+    run_open_tool_loop,
+)
 from orchestrator.planners.deterministic import DeterministicPlanner
 from orchestrator.planners.vlm import (
     DEFAULT_ROUTERAI_MODEL,
@@ -384,6 +389,7 @@ class DemoSessionManager:
                 "backend_sha": aruco_sha if self._default_backend == "aruco" else PINNED_ORACLE_BACKEND_SHA,
                 "backend_shas": {"aruco": aruco_sha, "oracle": PINNED_ORACLE_BACKEND_SHA},
                 "vlm_model": os.getenv("ROUTERAI_MODEL") or os.getenv("MTR_MODEL") or DEFAULT_ROUTERAI_MODEL,
+                "default_role_models": dict(DEFAULT_ARUCO_ROLE_MODELS),
                 "vlm_base_url": os.getenv("ROUTERAI_BASE_URL") or os.getenv("MTR_BASE_URL") or DEFAULT_ROUTERAI_URL,
                 "vlm_key_configured": _vlm_key_configured(),
             }
@@ -519,6 +525,8 @@ class DemoSessionManager:
                 trimmed = rv.strip()
                 if trimmed:
                     role_models[rk] = trimmed
+        elif planner_mode == "vlm_open_tools" and runtime_model is None:
+            role_models = dict(DEFAULT_ARUCO_ROLE_MODELS)
 
         is_vlm_mode = planner_mode in {"vlm", "vlm_roles", "vlm_open_tools"}
         resolved_vlm_cfg: VLMConfig | None = None

@@ -101,7 +101,7 @@ ARUCO_STEP_VERIFY_PROMPT = (
     "Rules:\n"
     "- If `plugin_result.success` is false, you MUST return status='failed' and state_matches_expected=false.\n"
     "- Use lowercase snake_case for `reason_code` (e.g. `step_ok`, `grasp_failed`, `target_unreachable`).\n"
-    "- Provide 1 to 4 concise strings in `evidence` (mention visual camera check if image attached)."
+    "- Provide 1 to 3 concise strings in `evidence` (<120 chars each; mention visual camera check if image attached)."
 )
 
 ARUCO_RECOVERY_PROMPT = (
@@ -656,6 +656,16 @@ def _parse_mission_verify_json(raw: dict[str, Any]) -> dict[str, Any]:
     return MissionAssessment.from_dict(raw).to_dict()
 
 
+DEFAULT_ARUCO_ROLE_MODELS: dict[str, str] = {
+    "decompose": "deepseek/deepseek-v4.1-flash",
+    "tool_plan": "openai/gpt-5.6-luna",
+    "step_verify": "anthropic/claude-haiku-5.5",
+    "recovery": "deepseek/deepseek-v4.1-flash",
+    "subtask_verify": "deepseek/deepseek-v4.1-flash",
+    "mission_verify": "deepseek/deepseek-v4.1-flash",
+}
+
+
 class OpenToolVLMClient:
     """Stateless single-turn OpenAI-compatible VLM client supporting all 6 orchestrator roles."""
 
@@ -1181,7 +1191,7 @@ def run_open_tool_loop(
         validator=_parse_decompose_json,
         input_summary=decompose_input_summary,
         attach_frame=False,
-        max_tokens=450,
+        max_tokens=1024,
     )
     if dec_err is not None or dec_obj is None:
         if dec_err in {"timeout_exceeded", "vlm_transport_error"}:
@@ -1363,7 +1373,7 @@ def run_open_tool_loop(
                     input_summary=tp_summary,
                     subtask_id=st_id,
                     attach_frame=True,
-                    max_tokens=500,
+                    max_tokens=1024,
                 )
                 if tp_err is not None or tp_obj is None:
                     return "stop", tp_err or "invalid_role_output", f"Ошибка Role 2 (tool_plan): {tp_detail}", None
@@ -1486,7 +1496,7 @@ def run_open_tool_loop(
                 input_summary=sv_summary,
                 subtask_id=st_id,
                 attach_frame=True,
-                max_tokens=320,
+                max_tokens=800,
             )
             if sv_err is not None or sv_obj is None:
                 return "stop", sv_err or "invalid_role_output", f"Ошибка Role 3 (step_verify): {sv_detail}", None
@@ -1508,7 +1518,7 @@ def run_open_tool_loop(
                         input_summary={**sv_summary, "recheck": True, "obs_seq": obs_seq},
                         subtask_id=st_id,
                         attach_frame=True,
-                        max_tokens=320,
+                        max_tokens=800,
                     )
                     if sv2_err is not None or sv2_obj is None:
                         return "stop", sv2_err or "invalid_role_output", f"Ошибка повторной Role 3 (step_verify): {sv2_detail}", None
@@ -1556,7 +1566,7 @@ def run_open_tool_loop(
                     input_summary=rec_summary,
                     subtask_id=st_id,
                     attach_frame=False,
-                    max_tokens=260,
+                    max_tokens=800,
                 )
                 if rec_err is not None or rec_obj is None:
                     return "stop", rec_err or "invalid_role_output", f"Ошибка Role 4 (recovery): {rec_detail}", None
@@ -1640,7 +1650,7 @@ def run_open_tool_loop(
                     input_summary=sv6_summary,
                     subtask_id=st_id,
                     attach_frame=False,
-                    max_tokens=260,
+                    max_tokens=800,
                 )
                 if sv6_err is not None or sv6_obj is None:
                     return "stop", sv6_err or "invalid_role_output", f"Ошибка Role 6 (subtask_verify): {sv6_detail}", sub_info
@@ -1784,7 +1794,7 @@ def run_open_tool_loop(
             validator=_parse_mission_verify_json,
             input_summary=mv_summary,
             attach_frame=False,
-            max_tokens=320,
+            max_tokens=800,
         )
         if mv_err is not None or mv_obj is None:
             return _finish(False, mv_err or "invalid_role_output", f"Ошибка Role 5 (mission_verify): {mv_detail}", verify_payload=mission_ver_info)
