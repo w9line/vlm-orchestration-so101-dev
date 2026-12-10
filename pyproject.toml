@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vlm-orchestration-so101"
+version = "0.1.0"
+description = "VLM-ready bounded agent loop and plugin adapters for SO-101 manipulation"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.optional-dependencies]
+sim = [
+  "so101-oracle-backend @ git+https://github.com/w9line/so101-oracle-backend.git@234b1404f5febf08d888aa3992957b3b0c68f4e1",
+]
+dev = [
+  "pytest>=8.0",
+]
+
+[project.scripts]
+so101-orchestrator = "orchestrator.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["orchestrator*", "plugins*", "demo*", "benchmarks*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+markers = [
+  "mujoco: integration tests requiring so101-oracle-backend and MuJoCo",
+]

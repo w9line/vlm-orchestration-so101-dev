@@ -1,0 +1,793 @@
+{
+  "seed_5": {
+    "trace_path": "artifacts/traces/diag_seed5_6_7_8/seed5_pick_diag.jsonl",
+    "events": [
+      {
+        "step": 0,
+        "action": "initial_observe",
+        "sim_time_s": 0.0,
+        "gripper": "unknown",
+        "held_object_id": null,
+        "red_cube_01": {
+          "id": "red_cube_01",
+          "region": "center",
+          "held": false,
+          "stable": false,
+          "position_m": [
+            0.24828,
+            -0.07434,
+            0.015
+          ],
+          "orientation_wxyz": [
+            0.081,
+            0.0,
+            0.0,
+            0.99671
+          ]
+        }
+      },
+      {
+        "step": 1,
+        "action": "pick",
+        "pick_attempt": 1,
+        "note": "within_2_pick_limit",
+        "success": false,
+        "status": "failed",
+        "error": {
+          "code": "GRASP_FAILED",
+          "message": "Synthetic first grasp failure (injected_adapter_fault)",
+          "retryable": true,
+          "details": {
+            "fault_source": "injected_adapter_fault",
+            "synthetic_interface_fault": true,
+            "attempt": 1
+          }
+        },
+        "pick_output": {},
+        "sim_time_s": 0.0,
+        "gripper": "unknown",
+        "held_object_id": null,
+        "red_cube_01": {
+          "id": "red_cube_01",
+          "region": "center",
+          "held": false,
+          "stable": false,
+          "position_m": [
+            0.24828,
+            -0.07434,
+            0.015
+          ],
+          "orientation_wxyz": [
+            0.081,
+            0.0,
+            0.0,
+            0.99671
+          ]
+        }
+      },
+      {
+        "step": 2,
+        "action": "pick",
+        "pick_attempt": 2,
+        "note": "within_2_pick_limit",
+        "success": true,
+        "status": "completed",
+        "error": null,
+        "pick_output": {
+          "target": "red_cube_01",
+          "object_id": "red_cube_01",
+          "ik_errors_m": [
+            0.0007058999456829596,
+            0.0009210444777446772,
+            0.0006562771649191935,
+            0.0008643793183067216
+          ],
+          "pinch_offset_m": [
+            0.004558427732378523,
+            -0.002518782800216668,
+            0.03
+          ],
+          "height_before_m": 0.015,
+          "height_after_m": 0.08280002187355302
+        },
+        "sim_time_s": 9.233333333333302,
+        "gripper": "holding",
+        "held_object_id": "red_cube_01",
+        "red_cube_01": {
+          "id": "red_cube_01",
+          "region": "center",
+          "held": true,
+          "stable": false,
+          "position_m": [
+            0.23803,
+            -0.07018,
+            0.0828
+          ],
+          "orientation_wxyz": [
+            0.1883,
+            -0.23021,
+            0.02547,
+            0.95441
+          ]
+        }
+      },
+      {
+        "step": 12,
+        "action": "place_and_verify",
+        "place_success": true,
+        "place_error": null,
+        "verify_output": {
+          "success": true,
+          "status": "satisfied",
+          "result": {
+            "operator": "all",
+            "status": "satisfied",
+            "children": [
+              {
+                "predicate": "in_region",
+                "arguments": {
+                  "object": "red_cube_01",
+                  "region": "left"
+                },
+                "status": "satisfied",
+                "reason": "evaluated from current oracle state"
+              },
+              {
+                "predicate": "gripper_empty",
+                "arguments": {},
+                "status": "satisfied",
+                "reason": "evaluated from current oracle state"
+              },
+              {
+                "predicate": "stable",
+                "arguments": {
+                  "object": "red_cube_01"
+                },
+                "status": "satisfied",
+                "reason": "evaluated from current oracle state"
+              }
+            ]
+          }
+        },
+        "sim_time_s": 17.233333333333732,
+        "gripper": "open",
+        "held_object_id": null,
+        "red_cube_01": {
+          "id": "red_cube_01",
+          "region": "left",
+          "held": false,
+          "stable": true,
+          "position_m": [
+            0.18055,
+            0.22253,
+            0.01494
+          ],
+          "orientation_wxyz": [
+            -0.43058,
+            0.0,
+            -0.0,
+            0.90255
+          ]
+        }
+      }
+    ]
+  },
+  "seed_6": {
+    "trace_path": "artifacts/traces/diag_seed5_6_7_8/seed6_pick_diag.jsonl",
+    "events": [
+      {
+        "step": 0,
+        "action": "initial_observe",
+        "sim_time_s": 0.0,
+        "gripper": "unknown",
+        "held_object_id": null,
+        "red_cube_01": {
+          "id": "red_cube_01",
+          "region": "center",
+          "held": false,
+          "stable": true,
+          "position_m": [
+            0.27198,
+            -0.0189,
+            0.015
+          ],
+          "orientation_wxyz": [
+            0.37478,
+            0.0,
+            0.0,
+            -0.92711
+          ]
+        }
+      },
+      {
+        "step": 1,
+        "action": "pick",
+        "pick_attempt": 1,
+        "note": "within_2_pick_limit",
+        "success": false,
+        "status": "failed",
+        "error": {
+          "code": "GRASP_FAILED",
+          "message": "Synthetic first grasp failure (injected_adapter_fault)",
+          "retryable": true,
+          "details": {
+            "fault_source": "injected_adapter_fault",
+            "synthetic_interface_fault": true,
+            "attempt": 1
+          }
+        },
+        "pick_output": {},
+        "sim_time_s": 0.0,
+        "gripper": "unknown",
+        "held_object_id": null,
+        "red_cube_01": {
+          "id": "red_cube_01",
+          "region": "center",
+          "held": false,
+          "stable": true,
+          "position_m": [
+            0.27198,
+            -0.0189,
+            0.015
+          ],
+          "orientation_wxyz": [
+            0.37478,
+            0.0,
+            0.0,
+            -0.92711
+          ]
+        }
+      },
+      {
+        "step": 2,
+        "action": "pick",
+        "pick_attempt": 2,
+        "note": "within_2_pick_limit",
+        "success": false,
+        "status": "failed",
+        "error": {
+          "code": "GRASP_FAILED",
+          "message": "MuJoCo did not confirm a held object after the grasp attempt",
+          "retryable": true,
+          "details": {}
+        },
+        "pick_output": {
+          "target": "red_cube_01",
+          "object_id": "red_cube_01",
+          "ik_errors_m": [
+            0.0007012399311831234,
+            0.0009619156406443937,
+            0.0007122188280612968,
+            0.0007005422822993508
+          ],
+          "pinch_offset_m": [
+            0.00495758636507726,
+            -0.00044045518038471343,
+            0.03
+          ],
+          "height_before_m": 0.015,
+          "height_after_m": 0.014938798431985386
+        },
+        "sim_time_s": 9.233333333333302,
+        "gripper": "closed",
+        "held_object_id": null,
+        "red_cube_01": {
+          "id": "red_cube_01",
+          "region": "center",
+          "held": false,
+          "stable": true,
+          "position_m": [
+            0.292,
+            -0.0542,
+            0.01494
+          ],
+          "orientation_wxyz": [
+            -0.70466,
+            0.70466,
+            -0.05882,
+            0.05882
+          ]
+        }
+      },
+      {
+        "step": 3,
+        "action": "pick",
+        "pick_attempt": 3,
+        "note": "offline_probe_3rd_attempt",
+        "success": true,
+        "status": "completed",
+        "error": null,
+        "pick_output": {
+          "target": "red_cube_01",
+          "object_id": "red_cube_01",
+          "ik_errors_m": [
+            0.000858431975472201,
+            0.0006114798102926904,
+            0.0007084607824997573,
+            0.0008979141110686051
+          ],
+          "pinch_offset_m": [
+            0.00406484401341739,
+            -0.0009126630679960265,
+            0.03
+          ],
+          "height_before_m": 0.014938798431985386,
+          "height_after_m": 0.07499046924509765
+        },
+        "sim_time_s": 18.46666666666752,
+        "gripper": "holding",
+        "held_object_id": "red_cube_01",
+        "red_cube_01": {
+          "id": "red_cube_01",
+          "region": "center",
+          "held": true,
+          "stable": false,
+          "position_m": [
+            0.28574,
+            -0.05293,
+            0.07499
+          ],
+          "orientation_wxyz": [
+            -0.67695,
+            0.69612,
+            0.07571,
+            0.22676
+          ]
+        }
+      },
+      {
+        "step": 13,
+        "action": "place_and_verify",
+        "place_success": true,
+        "place_error": null,
+        "verify_output": {
+          "success": true,
+          "status": "satisfied",
+          "result": {
+            "operator": "all",
+            "status": "satisfied",
+            "children": [
+              {
+                "predicate": "in_region",
+                "arguments": {
+                  "object": "red_cube_01",
+                  "region": "left"
+                },
+                "status": "satisfied",
+                "reason": "evaluated from current oracle state"
+              },
+              {
+                "predicate": "gripper_empty",
+                "arguments": {},
+                "status": "satisfied",
+                "reason": "evaluated from current oracle state"
+              },
+              {
+                "predicate": "stable",
+                "arguments": {
+                  "object": "red_cube_01"
+                },
+                "status": "satisfied",
+                "reason": "evaluated from current oracle state"
+              }
+            ]
+          }
+        },
+        "sim_time_s": 26.466666666670477,
+        "gripper": "open",
+        "held_object_id": null,
+        "red_cube_01": {
+          "id": "red_cube_01",
+          "region": "left",
+          "held": false,
+          "stable": true,
+          "position_m": [
+            0.17903,
+            0.22326,
+            0.01494
+          ],
+          "orientation_wxyz": [
+            -0.62253,
+            0.62253,
+            0.33534,
+            -0.33534
+          ]
+        }
+      }
+    ]
+  },
+  "seed_7": {
+    "trace_path": "artifacts/traces/diag_seed5_6_7_8/seed7_pick_diag.jsonl",
+    "events": [
+      {
+        "step": 0,
+        "action": "initial_observe",
+        "sim_time_s": 0.0,
+        "gripper": "unknown",
+        "held_object_id": null,
+        "red_cube_01": {
+          "id": "red_cube_01",
+          "region": "center",
+          "held": false,
+          "stable": true,
+          "position_m": [
+            0.20636,
+            -0.06204,
+            0.015
+          ],
+          "orientation_wxyz": [
+            0.98515,
+            0.0,
+            0.0,
+            -0.17169
+          ]
+        }
+      },
+      {
+        "step": 1,
+        "action": "pick",
+        "pick_attempt": 1,
+        "note": "within_2_pick_limit",
+        "success": false,
+        "status": "failed",
+        "error": {
+          "code": "GRASP_FAILED",
+          "message": "Synthetic first grasp failure (injected_adapter_fault)",
+          "retryable": true,
+          "details": {
+            "fault_source": "injected_adapter_fault",
+            "synthetic_interface_fault": true,
+            "attempt": 1
+          }
+        },
+        "pick_output": {},
+        "sim_time_s": 0.0,
+        "gripper": "unknown",
+        "held_object_id": null,
+        "red_cube_01": {
+          "id": "red_cube_01",
+          "region": "center",
+          "held": false,
+          "stable": true,
+          "position_m": [
+            0.20636,
+            -0.06204,
+            0.015
+          ],
+          "orientation_wxyz": [
+            0.98515,
+            0.0,
+            0.0,
+            -0.17169
+          ]
+        }
+      },
+      {
+        "step": 2,
+        "action": "pick",
+        "pick_attempt": 2,
+        "note": "within_2_pick_limit",
+        "success": false,
+        "status": "failed",
+        "error": {
+          "code": "GRASP_FAILED",
+          "message": "MuJoCo did not confirm a held object after the grasp attempt",
+          "retryable": true,
+          "details": {}
+        },
+        "pick_output": {
+          "target": "red_cube_01",
+          "object_id": "red_cube_01",
+          "ik_errors_m": [
+            0.0009780481171910663,
+            0.000933412729494376,
+            0.0008734647583145213,
+            0.0009543959392377603
+          ],
+          "pinch_offset_m": [
+            0.003329893376739723,
+            -0.0019131839655422214,
+            0.03
+          ],
+          "height_before_m": 0.015,
+          "height_after_m": 0.014938798431985404
+        },
+        "sim_time_s": 9.233333333333302,
+        "gripper": "closed",
+        "held_object_id": null,
+        "red_cube_01": {
+          "id": "red_cube_01",
+          "region": "center",
+          "held": false,
+          "stable": true,
+          "position_m": [
+            0.20541,
+            -0.09276,
+            0.01494
+          ],
+          "orientation_wxyz": [
+            0.70011,
+            0.70011,
+            -0.09921,
+            -0.09921
+          ]
+        }
+      },
+      {
+        "step": 3,
+        "action": "pick",
+        "pick_attempt": 3,
+        "note": "offline_probe_3rd_attempt",
+        "success": false,
+        "status": "failed",
+        "error": {
+          "code": "GRASP_FAILED",
+          "message": "MuJoCo did not confirm a held object after the grasp attempt",
+          "retryable": true,
+          "details": {}
+        },
+        "pick_output": {
+          "target": "red_cube_01",
+          "object_id": "red_cube_01",
+          "ik_errors_m": [
+            0.000962295405898482,
+            0.0009984906924909774,
+            0.0007506136626393554,
+            0.000989547258750492
+          ],
+          "pinch_offset_m": [
+            0.0037917573058575404,
+            -0.0028380272707747706,
+            0.03
+          ],
+          "height_before_m": 0.014938798431985404,
+          "height_after_m": 0.014938798431985385
+        },
+        "sim_time_s": 18.46666666666752,
+        "gripper": "closed",
+        "held_object_id": null,
+        "red_cube_01": {
+          "id": "red_cube_01",
+          "region": "right",
+          "held": false,
+          "stable": true,
+          "position_m": [
+            0.21836,
+            -0.12071,
+            0.01494
+          ],
+          "orientation_wxyz": [
+            0.51064,
+            0.51064,
+            -0.48913,
+            -0.48913
+          ]
+        }
+      }
+    ]
+  },
+  "seed_8": {
+    "trace_path": "artifacts/traces/diag_seed5_6_7_8/seed8_pick_diag.jsonl",
+    "events": [
+      {
+        "step": 0,
+        "action": "initial_observe",
+        "sim_time_s": 0.0,
+        "gripper": "unknown",
+        "held_object_id": null,
+        "red_cube_01": {
+          "id": "red_cube_01",
+          "region": "center",
+          "held": false,
+          "stable": true,
+          "position_m": [
+            0.19896,
+            -0.068,
+            0.015
+          ],
+          "orientation_wxyz": [
+            0.57208,
+            0.0,
+            0.0,
+            -0.8202
+          ]
+        }
+      },
+      {
+        "step": 1,
+        "action": "pick",
+        "pick_attempt": 1,
+        "note": "within_2_pick_limit",
+        "success": false,
+        "status": "failed",
+        "error": {
+          "code": "GRASP_FAILED",
+          "message": "Synthetic first grasp failure (injected_adapter_fault)",
+          "retryable": true,
+          "details": {
+            "fault_source": "injected_adapter_fault",
+            "synthetic_interface_fault": true,
+            "attempt": 1
+          }
+        },
+        "pick_output": {},
+        "sim_time_s": 0.0,
+        "gripper": "unknown",
+        "held_object_id": null,
+        "red_cube_01": {
+          "id": "red_cube_01",
+          "region": "center",
+          "held": false,
+          "stable": true,
+          "position_m": [
+            0.19896,
+            -0.068,
+            0.015
+          ],
+          "orientation_wxyz": [
+            0.57208,
+            0.0,
+            0.0,
+            -0.8202
+          ]
+        }
+      },
+      {
+        "step": 2,
+        "action": "pick",
+        "pick_attempt": 2,
+        "note": "within_2_pick_limit",
+        "success": false,
+        "status": "failed",
+        "error": {
+          "code": "GRASP_FAILED",
+          "message": "MuJoCo did not confirm a held object after the grasp attempt",
+          "retryable": true,
+          "details": {}
+        },
+        "pick_output": {
+          "target": "red_cube_01",
+          "object_id": "red_cube_01",
+          "ik_errors_m": [
+            0.0009995905293011351,
+            0.0008943321181558537,
+            0.0008048446281636881,
+            0.0009957538390208793
+          ],
+          "pinch_offset_m": [
+            0.0029396030729790523,
+            -0.0014036477274585318,
+            0.03
+          ],
+          "height_before_m": 0.015,
+          "height_after_m": 0.014938798431985404
+        },
+        "sim_time_s": 9.233333333333302,
+        "gripper": "closed",
+        "held_object_id": null,
+        "red_cube_01": {
+          "id": "red_cube_01",
+          "region": "center",
+          "held": false,
+          "stable": true,
+          "position_m": [
+            0.22316,
+            -0.06984,
+            0.01494
+          ],
+          "orientation_wxyz": [
+            0.83402,
+            0.0,
+            -0.0,
+            -0.55174
+          ]
+        }
+      },
+      {
+        "step": 3,
+        "action": "pick",
+        "pick_attempt": 3,
+        "note": "offline_probe_3rd_attempt",
+        "success": true,
+        "status": "completed",
+        "error": null,
+        "pick_output": {
+          "target": "red_cube_01",
+          "object_id": "red_cube_01",
+          "ik_errors_m": [
+            0.0008250577997908134,
+            0.0009349712992283636,
+            0.0006718000788111671,
+            0.0009270837201989585
+          ],
+          "pinch_offset_m": [
+            0.00460438936377916,
+            -0.0018925710373699778,
+            0.03
+          ],
+          "height_before_m": 0.014938798431985404,
+          "height_after_m": 0.08839245461972062
+        },
+        "sim_time_s": 18.46666666666752,
+        "gripper": "holding",
+        "held_object_id": "red_cube_01",
+        "red_cube_01": {
+          "id": "red_cube_01",
+          "region": "center",
+          "held": true,
+          "stable": false,
+          "position_m": [
+            0.20971,
+            -0.06811,
+            0.08839
+          ],
+          "orientation_wxyz": [
+            -0.28024,
+            -0.10227,
+            -0.95443,
+            -0.00857
+          ]
+        }
+      },
+      {
+        "step": 13,
+        "action": "place_and_verify",
+        "place_success": true,
+        "place_error": null,
+        "verify_output": {
+          "success": true,
+          "status": "satisfied",
+          "result": {
+            "operator": "all",
+            "status": "satisfied",
+            "children": [
+              {
+                "predicate": "in_region",
+                "arguments": {
+                  "object": "red_cube_01",
+                  "region": "left"
+                },
+                "status": "satisfied",
+                "reason": "evaluated from current oracle state"
+              },
+              {
+                "predicate": "gripper_empty",
+                "arguments": {},
+                "status": "satisfied",
+                "reason": "evaluated from current oracle state"
+              },
+              {
+                "predicate": "stable",
+                "arguments": {
+                  "object": "red_cube_01"
+                },
+                "status": "satisfied",
+                "reason": "evaluated from current oracle state"
+              }
+            ]
+          }
+        },
+        "sim_time_s": 26.466666666670477,
+        "gripper": "open",
+        "held_object_id": null,
+        "red_cube_01": {
+          "id": "red_cube_01",
+          "region": "left",
+          "held": false,
+          "stable": true,
+          "position_m": [
+            0.17462,
+            0.23055,
+            0.01494
+          ],
+          "orientation_wxyz": [
+            -0.0,
+            0.49576,
+            -0.86846,
+            0.0
+          ]
+        }
+      }
+    ]
+  }
+}
