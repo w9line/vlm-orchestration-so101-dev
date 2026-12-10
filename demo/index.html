@@ -134,6 +134,15 @@
       gap: 12px;
     }
 
+    .cameras-grid.aruco-three .cam-box[data-cam-box="front"] {
+      grid-column: 1 / -1;
+    }
+
+    .cameras-grid.aruco-three .cam-box[data-cam-box="front"] .cam-frame-wrap {
+      aspect-ratio: 16 / 9;
+      max-height: 340px;
+    }
+
     @media (max-width: 680px) {
       .cameras-grid { grid-template-columns: 1fr; }
     }
@@ -313,6 +322,14 @@
       grid-template-columns: 1fr 1fr;
       grid-template-rows: 1fr 1fr;
       gap: 10px;
+    }
+
+    .cam-fs-grid.aruco-three {
+      grid-template-rows: 1.25fr 1fr;
+    }
+
+    .cam-fs-grid.aruco-three .cam-fs-tile[data-fs-pick="front"] {
+      grid-column: 1 / -1;
     }
 
     .cam-fs-tile {
@@ -728,17 +745,17 @@
     <section>
       <div class="card">
         <div class="card-header">
-          <h2 class="card-title">Живой поток MuJoCo · 4 камеры</h2>
+          <h2 class="card-title" id="camCardTitle">Живой поток MuJoCo · 1 рабочая (Front) + 2 обзорные</h2>
           <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
-            <button type="button" class="cam-fs-btn" id="btnFullscreenAll" title="Развернуть все 4 камеры на весь экран">⛶ Все 4 камеры</button>
+            <button type="button" class="cam-fs-btn" id="btnFullscreenAll" title="Развернуть все камеры на весь экран">⛶ Все 3 камеры</button>
             <span class="pill accent" id="frameModeBadge">Live · 1.0×</span>
           </div>
         </div>
 
-        <div class="cameras-grid">
-          <div class="cam-box">
+        <div class="cameras-grid aruco-three" id="camerasGrid">
+          <div class="cam-box" data-cam-box="front">
             <div class="cam-label">
-              <span>CAM · FRONT (ArUco + VLM)</span>
+              <span>CAM · FRONT (Единственная рабочая: Метки + Рука + VLM)</span>
               <span class="cam-label-right">
                 <span id="frontSeqLabel">seed=0</span>
                 <button type="button" class="cam-fs-btn" data-cam-fs="front" title="На весь экран">⛶</button>
@@ -750,9 +767,9 @@
             </div>
           </div>
 
-          <div class="cam-box">
+          <div class="cam-box" data-cam-box="wrist" style="display:none;">
             <div class="cam-label">
-              <span>CAM · WRIST (Захват + Verify)</span>
+              <span>CAM · WRIST (Oracle)</span>
               <span class="cam-label-right">
                 <span id="wristSeqLabel">seed=0</span>
                 <button type="button" class="cam-fs-btn" data-cam-fs="wrist" title="На весь экран">⛶</button>
@@ -764,9 +781,9 @@
             </div>
           </div>
 
-          <div class="cam-box">
+          <div class="cam-box" data-cam-box="left">
             <div class="cam-label">
-              <span>CAM · LEFT (Обзор · без VLM)</span>
+              <span>CAM · LEFT (Обзор · без меток/VLM)</span>
               <span class="cam-label-right">
                 <span id="leftSeqLabel">seed=0</span>
                 <button type="button" class="cam-fs-btn" data-cam-fs="left" title="На весь экран">⛶</button>
@@ -778,9 +795,9 @@
             </div>
           </div>
 
-          <div class="cam-box">
+          <div class="cam-box" data-cam-box="right">
             <div class="cam-label">
-              <span>CAM · RIGHT (Обзор · без VLM)</span>
+              <span>CAM · RIGHT (Обзор · без меток/VLM)</span>
               <span class="cam-label-right">
                 <span id="rightSeqLabel">seed=0</span>
                 <button type="button" class="cam-fs-btn" data-cam-fs="right" title="На весь экран">⛶</button>
@@ -1056,9 +1073,9 @@
   <div class="cam-fs-overlay" id="camFullscreenOverlay" aria-hidden="true">
     <div class="cam-fs-bar">
       <div class="cam-fs-tabs" id="fsModeTabs">
-        <button type="button" class="cam-fs-tab" data-fs-mode="grid">⊞ Все 4 камеры</button>
-        <button type="button" class="cam-fs-tab" data-fs-mode="front">CAM · FRONT (ArUco + VLM)</button>
-        <button type="button" class="cam-fs-tab" data-fs-mode="wrist">CAM · WRIST (Verify)</button>
+        <button type="button" class="cam-fs-tab" data-fs-mode="grid" id="btnFsTabGrid">⊞ Все 3 камеры</button>
+        <button type="button" class="cam-fs-tab" data-fs-mode="front">CAM · FRONT (Рабочая + VLM)</button>
+        <button type="button" class="cam-fs-tab" data-fs-mode="wrist" style="display:none;">CAM · WRIST (Oracle)</button>
         <button type="button" class="cam-fs-tab" data-fs-mode="left">CAM · LEFT (Обзор)</button>
         <button type="button" class="cam-fs-tab" data-fs-mode="right">CAM · RIGHT (Обзор)</button>
       </div>
@@ -1071,14 +1088,14 @@
       <div class="cam-fs-single" id="fsSingleWrap" style="display:none;">
         <img id="fsSingleImg" alt="Fullscreen camera view" />
       </div>
-      <div class="cam-fs-grid" id="fsGridWrap" style="display:none;">
+      <div class="cam-fs-grid aruco-three" id="fsGridWrap" style="display:none;">
         <div class="cam-fs-tile" data-fs-pick="front" title="Кликните для увеличения CAM · FRONT">
           <img id="fsGridImg_front" alt="Front camera" />
-          <span class="cam-fs-tile-tag">CAM · FRONT (ArUco + VLM)</span>
+          <span class="cam-fs-tile-tag">CAM · FRONT (Единственная рабочая + VLM)</span>
         </div>
-        <div class="cam-fs-tile" data-fs-pick="wrist" title="Кликните для увеличения CAM · WRIST">
+        <div class="cam-fs-tile" data-fs-pick="wrist" style="display:none;" title="Кликните для увеличения CAM · WRIST">
           <img id="fsGridImg_wrist" alt="Wrist camera" />
-          <span class="cam-fs-tile-tag">CAM · WRIST (Verify)</span>
+          <span class="cam-fs-tile-tag">CAM · WRIST (Oracle)</span>
         </div>
         <div class="cam-fs-tile" data-fs-pick="left" title="Кликните для увеличения CAM · LEFT">
           <img id="fsGridImg_left" alt="Left camera" />
@@ -1511,7 +1528,7 @@
         const backendLabel = backend === "aruco" ? "ArUco Tools" : "MuJoCo Oracle";
         const urls = {
           front: `/api/preview?seed=${seed}&backend=${encodeURIComponent(backend)}&camera=front&t=${stamp}`,
-          wrist: `/api/preview?seed=${seed}&backend=${encodeURIComponent(backend)}&camera=wrist&t=${stamp}`,
+          wrist: backend === "oracle" ? `/api/preview?seed=${seed}&backend=${encodeURIComponent(backend)}&camera=wrist&t=${stamp}` : null,
           left: backend === "aruco" ? `/api/preview?seed=${seed}&backend=${encodeURIComponent(backend)}&camera=left&t=${stamp}` : null,
           right: backend === "aruco" ? `/api/preview?seed=${seed}&backend=${encodeURIComponent(backend)}&camera=right&t=${stamp}` : null,
         };
@@ -1994,6 +2011,44 @@
             plannerSel.value = "vlm_roles";
           }
           faultSel.disabled = false;
+        }
+
+        // Camera visibility: live ArUco stand has 1 working front camera (no wrist) + 2 view-only side cameras
+        const camGrid = $("camerasGrid");
+        const fsGrid = $("fsGridWrap");
+        if (camGrid) camGrid.classList.toggle("aruco-three", isAruco);
+        if (fsGrid) fsGrid.classList.toggle("aruco-three", isAruco);
+        if ($("camCardTitle")) {
+          $("camCardTitle").textContent = isAruco
+            ? "Живой поток MuJoCo · 1 рабочая (Front) + 2 обзорные"
+            : "Живой поток MuJoCo · Front & Wrist (Oracle)";
+        }
+        if ($("btnFullscreenAll")) {
+          $("btnFullscreenAll").textContent = isAruco ? "⛶ Все 3 камеры" : "⛶ Обе камеры";
+        }
+        if ($("btnFsTabGrid")) {
+          $("btnFsTabGrid").textContent = isAruco ? "⊞ Все 3 камеры" : "⊞ Обе камеры";
+        }
+        const showCam = { front: true, wrist: !isAruco, left: isAruco, right: isAruco };
+        ALL_CAMERAS.forEach((c) => {
+          const vis = showCam[c];
+          const box = document.querySelector(`[data-cam-box="${c}"]`);
+          const tab = document.querySelector(`#fsModeTabs [data-fs-mode="${c}"]`);
+          const tile = document.querySelector(`[data-fs-pick="${c}"]`);
+          if (box) box.style.display = vis ? "flex" : "none";
+          if (tab) tab.style.display = vis ? "inline-flex" : "none";
+          if (tile) tile.style.display = vis ? "flex" : "none";
+        });
+        const frameSel = $("frameModeSelect");
+        if (frameSel) {
+          const wristOpt = frameSel.querySelector('option[value="wrist"]');
+          if (wristOpt) {
+            wristOpt.disabled = isAruco;
+            wristOpt.hidden = isAruco;
+          }
+          if (isAruco && frameSel.value === "wrist") {
+            frameSel.value = "front";
+          }
         }
 
         const presets = backendPresets[backend] || backendPresets.aruco;

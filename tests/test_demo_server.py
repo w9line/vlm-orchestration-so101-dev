@@ -478,11 +478,14 @@ def test_aruco_side_view_cameras_and_fullscreen_ui() -> None:
     assert sim_mod.CAMERAS == {"scene": "front", "wrist": "wrist_cam"}
     assert sim_mod.VIEW_CAMERAS == {"left": "side_left", "right": "side_right"}
     try:
-        for cam in ("front", "wrist", "left", "right"):
+        for cam in ("front", "left", "right"):
             res = plugin.invoke_tool("get_frame", {"camera": cam})
             assert res.success is True, f"get_frame({cam}) failed: {res.error}"
             assert res.output["width"] > 0 and res.output["height"] > 0
-        # Marker calibration + observe remain 100% functional on front/wrist only
+        # No wrist camera exposed in ArUco live stand
+        w_res = plugin.invoke_tool("get_frame", {"camera": "wrist"})
+        assert w_res.success is False
+        # Marker calibration + observe remain 100% functional from front camera only
         assert plugin.invoke_tool("calibrate", {}).success is True
         obs = plugin.invoke_tool("observe", {})
         assert obs.success is True and len(obs.output["objects"]) >= 4
@@ -497,10 +500,10 @@ def test_aruco_side_view_cameras_and_fullscreen_ui() -> None:
     try:
         with urllib.request.urlopen(f"{base}/", timeout=5.0) as resp:
             html = resp.read().decode("utf-8")
-            for marker in ("frontCamImg", "wristCamImg", "leftCamImg", "rightCamImg", "camFullscreenOverlay", "btnFullscreenAll"):
+            for marker in ("frontCamImg", "leftCamImg", "rightCamImg", "camFullscreenOverlay", "btnFullscreenAll"):
                 assert marker in html
 
-        for cam in ("front", "wrist", "left", "right"):
+        for cam in ("front", "left", "right"):
             with urllib.request.urlopen(f"{base}/api/preview?seed=0&backend=aruco&camera={cam}", timeout=10.0) as resp:
                 png = resp.read()
                 assert resp.status == 200
@@ -508,17 +511,18 @@ def test_aruco_side_view_cameras_and_fullscreen_ui() -> None:
 
         with urllib.request.urlopen(f"{base}/api/preview_state?seed=0&backend=aruco", timeout=10.0) as resp:
             st = json.loads(resp.read().decode("utf-8"))
-            assert st["cameras"] == ["front", "left", "right", "wrist"]
+            assert st["cameras"] == ["front", "left", "right"]
 
-        # View-only side cameras must never be accepted as VLM frame_mode
-        code, err = _http_json(
-            f"{base}/api/runs",
-            method="POST",
-            body={"instruction": "test", "frame_mode": "left", "api_key": "sk-dummy"},
-        )
-        assert code == 400
-        assert err["error"] == "invalid_request"
-        assert "frame_mode" in json.dumps(err)
+        # View-only side cameras and wrist camera must never be accepted as VLM frame_mode in aruco
+        for bad_fm in ("left", "wrist"):
+            code, err = _http_json(
+                f"{base}/api/runs",
+                method="POST",
+                body={"instruction": "test", "frame_mode": bad_fm, "api_key": "sk-dummy"},
+            )
+            assert code == 400
+            assert err["error"] == "invalid_request"
+            assert "frame_mode" in json.dumps(err)
     finally:
         srv.shutdown()
         srv.server_close()

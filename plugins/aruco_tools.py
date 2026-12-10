@@ -289,10 +289,10 @@ class ArucoToolsPluginAdapter:
         specs.append(
             ToolSpec(
                 name="get_frame",
-                description="Capture raw RGB frame from 'front', 'wrist', 'left', or 'right' MuJoCo camera.",
+                description="Capture raw RGB frame from 'front' (working camera), 'left', or 'right' (view-only) MuJoCo camera.",
                 input_schema={
                     "type": "object",
-                    "properties": {"camera": {"type": "string", "enum": ["front", "wrist", "left", "right"]}},
+                    "properties": {"camera": {"type": "string", "enum": ["front", "left", "right"]}},
                     "required": ["camera"],
                     "additionalProperties": False,
                 },
@@ -306,7 +306,7 @@ class ArucoToolsPluginAdapter:
 
         if name == "get_frame":
             cam = args.get("camera")
-            role_map = {"front": "scene", "wrist": "wrist", "left": "left", "right": "right"}
+            role_map = {"front": "scene", "left": "left", "right": "right"}
             if cam not in role_map:
                 return ToolResult(
                     action_id="frame-invalid",
@@ -316,7 +316,7 @@ class ArucoToolsPluginAdapter:
                     duration_ms=0.0,
                     error=ErrorInfo(
                         code="INVALID_ARGUMENT",
-                        message="camera must be one of 'front', 'wrist', 'left', 'right'",
+                        message="camera must be one of 'front', 'left', 'right'",
                         retryable=False,
                     ),
                 )

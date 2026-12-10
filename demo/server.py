@@ -467,6 +467,8 @@ class DemoSessionManager:
             frame_mode = "front" if planner_mode in {"vlm", "vlm_roles", "vlm_open_tools"} else "none"
         if frame_mode not in _VALID_FRAME_MODES:
             raise ValueError(f"frame_mode must be one of {_VALID_FRAME_MODES}")
+        if backend == "aruco" and frame_mode == "wrist":
+            raise ValueError("aruco live stand has only the single front camera (no wrist); frame_mode must be 'front' or 'none'")
 
         playback_speed = payload.get("playback_speed", 1.0)
         if (
