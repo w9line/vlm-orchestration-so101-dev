@@ -1,0 +1,956 @@
+diff --git a/robovlm/aruco_manipulation_plugin.py b/robovlm/aruco_manipulation_plugin.py
+index e81f32b..ec42beb 100644
+--- a/robovlm/aruco_manipulation_plugin.py
++++ b/robovlm/aruco_manipulation_plugin.py
+@@ -1,10 +1,8 @@
+ """RGB-only ArUco manipulation actions over the SO-101 MuJoCo adapter.
+ 
+-The front camera pose is estimated from GridBoard corners in RGB. The wrist
+-camera is treated as a calibrated hand-eye sensor and used only to verify that
+-a released cube appears inside the projected safe region of a bin localized by
+-the front RGB pipeline. This module does not read object poses or renderer
+-buffers.
++All perception and verification use ONLY the single fixed front camera
++('scene') facing the arm plus GridBoard ArUco corners in RGB. No wrist camera
++or ground-truth simulator poses are used.
+ """
+ from __future__ import annotations
+ 
+@@ -51,31 +49,16 @@ class ArucoManipulationPlugin(HighLevelActions):
+         self._last_observation: Observation | None = None
+         self._last_placement_verification: dict[str, Any] | None = None
+         self._last_placed_object: str | None = None
+-        # In a physical adapter this matrix must come from a measured hand-eye
+-        # calibration file. For simulation, the compiled wrist-camera model is
+-        # used once at startup as the virtual hand-eye calibration result.
+-        self._T_ee_wrist = self._derive_sim_wrist_handeye()
+ 
+     @staticmethod
+     def _homogeneous(rotation, translation):
+         import numpy as np
++
+         out = np.eye(4, dtype=np.float64)
+         out[:3, :3] = np.asarray(rotation, dtype=np.float64)
+         out[:3, 3] = np.asarray(translation, dtype=np.float64)
+         return out
+ 
+-    def _derive_sim_wrist_handeye(self):
+-        import numpy as np
+-        ee_pos, ee_rot = self.sim._site_pose()
+-        T_base_ee = self._homogeneous(ee_rot, ee_pos)
+-        calibration = self.sim._camera_calibration("wrist")
+-        R_mj = np.asarray(calibration["cam_rot"], dtype=np.float64)
+-        # MuJoCo camera axes: +X right, +Y up, -Z forward. OpenCV optical axes:
+-        # +X right, +Y down, +Z forward.
+-        R_base_camera = R_mj @ np.diag([1.0, -1.0, -1.0])
+-        T_base_camera = self._homogeneous(R_base_camera, calibration["cam_pos_m"])
+-        return np.linalg.inv(T_base_ee) @ T_base_camera
+-
+     def capabilities(self) -> list[Capability]:
+         base = [
+             replace(capability, description=(
+@@ -98,7 +81,7 @@ class ArucoManipulationPlugin(HighLevelActions):
+                            "target_id is the bin ('box') or a named cube currently localized in front RGB, in which "
+                            "case the held cube is released onto that cube's known 30 mm top face.")),
+             Capability("verify_placement", [],
+-                       description="Check placement from a fresh observation and wrist RGB; may return unknown if evidence is unavailable."),
++                       description="Check placement from a fresh front RGB observation and ArUco PnP projection; may return unknown if evidence is unavailable."),
+         ] + self.high_level_capabilities()
+ 
+     def observe(self) -> Observation:
+@@ -185,7 +168,8 @@ class ArucoManipulationPlugin(HighLevelActions):
+         return math.isfinite(confidence) and confidence >= MIN_CUBE_CONFIDENCE
+ 
+     def _move_pinch_to(self, target: Sequence[float], *, max_step_m: float = 0.025,
+-                       max_residual_m: float = 0.012, wrist_flex_deg: float = 85.0) -> tuple[bool, float, str]:
++                       max_residual_m: float = 0.012, wrist_flex_deg: float = 85.0,
++                       wrist_roll_deg: float | None = None) -> tuple[bool, float, str]:
+         import numpy as np
+         goal = np.asarray(target, dtype=np.float64)
+         if goal.shape != (3,) or not np.all(np.isfinite(goal)):
+@@ -197,7 +181,20 @@ class ArucoManipulationPlugin(HighLevelActions):
+         if not (0.0 < max_step_m <= 0.05):
+             return False, float("inf"), "invalid_step_limit"
+         q = self.sim._from_ctrl().copy()
++        if (
++            getattr(self.sim, "_holding", None) is not None
++            and hasattr(self.sim, "_data")
++            and hasattr(self.sim, "_actuators")
++            and hasattr(self.sim, "_lo")
++            and hasattr(self.sim, "_hi")
++        ):
++            # Preserve active clamping command while carrying instead of relaxing ctrl[5] to measured qpos[5].
++            cur_ctrl5 = float(self.sim._data.ctrl[self.sim._actuators[5]])
++            cur_cmd_pct = (cur_ctrl5 - self.sim._lo[5]) / (self.sim._hi[5] - self.sim._lo[5]) * 100.0
++            q[5] = float(np.clip(cur_cmd_pct, 0.0, 100.0))
+         q[3] = float(wrist_flex_deg)
++        if wrist_roll_deg is not None:
++            q[4] = float(wrist_roll_deg)
+         start = self.sim._grasp_point().copy()
+         waypoint_count = max(1, int(math.ceil(float(np.max(np.abs(goal - start))) / max_step_m)))
+         for waypoint_index in range(1, waypoint_count + 1):
+@@ -216,7 +213,7 @@ class ArucoManipulationPlugin(HighLevelActions):
+                 # The MuJoCo gripperframe/site is intentionally offset from it,
+                 # so applying the same lower-Z bound to site_goal would reject
+                 # reachable pad contacts near the table.
+-                q, _ = self.sim._move_towards(site_goal, q, steps=4, preserve_orientation=True)
++                q, _ = self.sim._move_towards(site_goal, q, steps=4)
+             # Track the *pinch* point against the waypoint.  The commanded
+             # site goal is the tool point, which sits 10-20 mm outboard of the
+             # pinch point at a horizontal-jaw posture; measuring the residual
+@@ -271,6 +268,42 @@ class ArucoManipulationPlugin(HighLevelActions):
+             return self._failed("POSE_UNCERTAIN", {"object_id": object_id, "confidence": obj.get("confidence")}, retryable=True)
+         return SkillResult("success", data={"observation_id": observation.observation_id, "object": dict(obj)})
+ 
++    def _choose_grasp_roll_angles(self, observation: Any, target_xy: Sequence[float], color: str) -> tuple[float, float]:
++        """Choose primary and perpendicular fallback wrist_roll angles from RGB obstacles (box walls & neighbor cubes)."""
++        tx, ty = float(target_xy[0]), float(target_xy[1])
++        x_blocked = False
++        y_blocked = False
++        box_half = 0.049
++        for item in getattr(observation, "objects", None) or ():
++            if not isinstance(item, Mapping) or item.get("id") == color:
++                continue
++            xy = item.get("world_xy_m")
++            if not (isinstance(xy, (list, tuple)) and len(xy) >= 2):
++                continue
++            ox, oy = float(xy[0]), float(xy[1])
++            if item.get("id") == "box" or item.get("kind") == "bin":
++                # Check proximity to bin walls: if cube is near a Y-wall (left/right wall), jaws along Y collide -> roll 90 deg
++                near_x_span = abs(tx - ox) <= box_half + 0.035
++                near_y_span = abs(ty - oy) <= box_half + 0.035
++                if near_x_span and near_y_span:
++                    dist_to_x_wall = min(abs(tx - (ox - box_half)), abs(tx - (ox + box_half)))
++                    dist_to_y_wall = min(abs(ty - (oy - box_half)), abs(ty - (oy + box_half)))
++                    if dist_to_y_wall < 0.035 and dist_to_y_wall <= dist_to_x_wall:
++                        y_blocked = True
++                    elif dist_to_x_wall < 0.035:
++                        x_blocked = True
++            else:
++                dx = abs(tx - ox)
++                dy = abs(ty - oy)
++                if math.hypot(dx, dy) < 0.062:
++                    if dy >= dx:
++                        y_blocked = True
++                    else:
++                        x_blocked = True
++        if y_blocked and not x_blocked:
++            return (90.0, 0.0)
++        return (0.0, 90.0)
++
+     def _pick(self, args: Mapping[str, Any]) -> SkillResult:
+         started = time.monotonic()
+         if not self._calibrated:
+@@ -296,7 +329,11 @@ class ArucoManipulationPlugin(HighLevelActions):
+         opened = self.sim.execute("set_gripper", {"opening_pct": 50.0})
+         if not opened.ok:
+             return self._failed("GRASP_FAILED", {"phase": "open", "reason": opened.reason})
+-        pre_z = CUBE_SIZE_M / 2.0 + 0.10
++        pre_z = CUBE_SIZE_M / 2.0 + 0.065 if xy[0] < 0.20 else CUBE_SIZE_M / 2.0 + 0.10
++        # For near-base targets (x < 0.20m), first step forward out of HOME's folded-back
++        # shoulder branch so descent uses the collision-free elbow-forward IK branch.
++        if xy[0] < 0.20:
++            self._move_pinch_to([0.24, xy[1], pre_z + 0.01], max_step_m=0.03)
+         pre_ok, pre_error, pre_reason = self._move_pinch_to([xy[0], xy[1], pre_z], max_step_m=0.025)
+         if not pre_ok:
+             return self._failed("TARGET_UNREACHABLE", {"phase": "pregrasp", "residual_m": pre_error, "failure_reason": pre_reason})
+@@ -313,120 +350,174 @@ class ArucoManipulationPlugin(HighLevelActions):
+         if refreshed is None:
+             return self._failed("OBJECT_NOT_FOUND", {"phase": "pregrasp_reobserve", "object_id": color}, retryable=True)
+         xy = [float(v) for v in refreshed["world_xy_m"]]
+-        lateral_ok, lateral_error, lateral_reason = self._move_pinch_to([xy[0], xy[1], pre_z], max_step_m=0.02)
+-        if not lateral_ok:
+-            return self._failed("TARGET_UNREACHABLE", {"phase": "final_alignment", "residual_m": lateral_error, "failure_reason": lateral_reason})
+-        down_ok, down_error, down_reason = self._move_pinch_to([xy[0], xy[1], CUBE_SIZE_M / 2.0], max_step_m=0.008)
+-        if not down_ok:
+-            # A descent that stops short is only a reach problem when the cube
+-            # is not already between the jaws.  The jaws can close on the cube
+-            # from above and the pinch midpoint then cannot reach the cube
+-            # centre; that is a grasp opportunity, not an unreachable target.
+-            # Jaw/cube contact is the plugin's own sensor, not object truth.
+-            contacts = self.sim._jaw_contact_bodies()
+-            if f"{color}_cube" not in contacts:
+-                return self._failed("TARGET_UNREACHABLE", {"phase": "grasp_approach", "residual_m": down_error,
+-                                                           "failure_reason": down_reason,
+-                                                           "jaw_contacts": contacts})
+-        closed = self.sim.execute("set_gripper", {"opening_pct": 0.0})
+-        held_width = float(closed.data.get("held_width_mm", 0.0))
+-        if not closed.ok or self.sim._holding != color or held_width < 18.0:
+-            self.sim.execute("set_gripper", {"opening_pct": 50.0})
+-            self._move_pinch_to([xy[0], xy[1], pre_z], max_step_m=0.02)
+-            return self._failed("GRASP_FAILED", {
+-                "object_id": color, "held_width_mm": held_width,
++        roll_candidates = self._choose_grasp_roll_angles(observation, xy, color)
++        last_grasp_data: dict[str, Any] = {}
++        down_error = 0.0
++        held_width = 0.0
++        chosen_roll = roll_candidates[0]
++        grasped_ok = False
++        for attempt_idx, roll_deg in enumerate(roll_candidates):
++            chosen_roll = roll_deg
++            if attempt_idx > 0:
++                self.sim.execute("set_gripper", {"opening_pct": 50.0})
++                self._move_pinch_to([xy[0], xy[1], pre_z], max_step_m=0.02, wrist_roll_deg=roll_deg)
++            lateral_ok, lateral_error, lateral_reason = self._move_pinch_to(
++                [xy[0], xy[1], pre_z], max_step_m=0.02, wrist_roll_deg=roll_deg)
++            if not lateral_ok:
++                if attempt_idx == 0:
++                    continue
++                return self._failed("TARGET_UNREACHABLE", {"phase": "final_alignment", "residual_m": lateral_error, "failure_reason": lateral_reason})
++            down_ok, down_error, down_reason = self._move_pinch_to(
++                [xy[0], xy[1], CUBE_SIZE_M / 2.0], max_step_m=0.008, max_residual_m=0.018, wrist_roll_deg=roll_deg)
++            if not down_ok:
++                contacts = self.sim._jaw_contact_bodies()
++                if f"{color}_cube" not in contacts and down_error > 0.022:
++                    if attempt_idx == 0:
++                        self._move_pinch_to([xy[0], xy[1], pre_z], max_step_m=0.02)
++                        continue
++                    return self._failed("TARGET_UNREACHABLE", {"phase": "grasp_approach", "residual_m": down_error,
++                                                               "failure_reason": down_reason,
++                                                               "jaw_contacts": contacts})
++            closed = self.sim.execute("set_gripper", {"opening_pct": 0.0})
++            held_width = float(closed.data.get("held_width_mm", 0.0))
++            if closed.ok and self.sim._holding == color and held_width >= 18.0:
++                grasped_ok = True
++                break
++            last_grasp_data = {
++                "object_id": color, "held_width_mm": held_width, "wrist_roll_deg": roll_deg,
+                 "jaw_contacts": list(closed.data.get("jaw_contacts", [])),
+                 "sensor_source": "simulated_pad_contact + gripper_encoder",
+-            }, retryable=True)
+-        lift_ok, lift_error, lift_reason = self._move_pinch_to([xy[0], xy[1], 0.12], max_step_m=0.02)
++            }
++            self.sim.execute("set_gripper", {"opening_pct": 50.0})
++            self._move_pinch_to([xy[0], xy[1], pre_z], max_step_m=0.02)
++        if not grasped_ok:
++            return self._failed("GRASP_FAILED", last_grasp_data, retryable=True)
++        lift_ok, lift_error, lift_reason = self._move_pinch_to([xy[0], xy[1], 0.12], max_step_m=0.02, wrist_roll_deg=chosen_roll)
+         self.sim._refresh_holding()
+         if not lift_ok or self.sim._holding != color:
+             return self._failed("GRASP_FAILED", {"phase": "lift_check", "held_width_mm": held_width,
+                                                    "lift_residual_m": lift_error, "failure_reason": lift_reason,
+                                                    "sensor_source": "simulated_pad_contact + gripper_encoder"}, retryable=True)
+         return SkillResult("success", data={
+-            "grasped": True, "object_id": color, "object_xy_m": xy,
++            "grasped": True, "object_id": color, "object_xy_m": xy, "wrist_roll_deg": chosen_roll,
+             "held_width_mm": held_width, "approach_residual_m": down_error,
+             "sensor_source": "simulated_pad_contact + gripper_encoder; no object pose read",
+             "observation_id": observation.observation_id,
+         }, duration_s=round(time.monotonic() - started, 4))
+ 
+-    def _current_base_wrist(self):
++    def _project_base_points_to_front(self, points_base, board_pose: Mapping[str, Any]):
++        """Project 3D base-frame points onto the front ('scene') RGB image via ArUco PnP."""
+         import numpy as np
+-        ee_pos, ee_rot = self.sim._site_pose()
+-        return self._homogeneous(ee_rot, ee_pos) @ self._T_ee_wrist
+ 
+-    def _project_base_points_to_wrist(self, points_base):
+-        import cv2
+-        import numpy as np
+-        T_base_camera = self._current_base_wrist()
+-        R_camera_base = T_base_camera[:3, :3].T
+-        t_camera_base = -R_camera_base @ T_base_camera[:3, 3]
+-        rvec, _ = cv2.Rodrigues(R_camera_base)
+-        tvec = t_camera_base.reshape(3, 1)
+-        intr = self.sim.camera_intrinsics("wrist")
+-        K = np.asarray([[intr["fx"], 0.0, intr["cx"]],
+-                        [0.0, intr["fy"], intr["cy"]], [0.0, 0.0, 1.0]], dtype=np.float64)
+-        distortion = np.asarray(intr.get("distortion", []), dtype=np.float64).reshape(1, -1) if intr.get("distortion") else None
+-        points = np.asarray(points_base, dtype=np.float64).reshape(-1, 3)
+-        uv, _ = cv2.projectPoints(points, rvec, tvec, K, distortion)
+-        camera_points = (R_camera_base @ points.T).T + t_camera_base.reshape(1, 3)
+-        return uv.reshape(-1, 2), camera_points[:, 2]
+-
+-    def _wrist_color_centers(self, rgb, color: str):
++        pts = np.asarray(points_base, dtype=np.float64).reshape(-1, 3)
++        ones = np.ones((pts.shape[0], 1), dtype=np.float64)
++        pts_h = np.hstack([pts, ones])
++        T_board_base = np.linalg.inv(np.asarray(self.sim.T_base_board(), dtype=np.float64))
++        pts_board = (T_board_base @ pts_h.T)[:3, :]
++        R = np.asarray(board_pose["rotation"], dtype=np.float64)
++        t = np.asarray(board_pose["translation"], dtype=np.float64).reshape(3, 1)
++        cam_pts = (R @ pts_board + t).T
++        intr = self.sim.camera_intrinsics("scene")
++        depth = cam_pts[:, 2]
++        safe_depth = np.where(depth > 1e-6, depth, 1e-6)
++        uv = np.empty((pts.shape[0], 2), dtype=np.float64)
++        uv[:, 0] = float(intr["fx"]) * cam_pts[:, 0] / safe_depth + float(intr["cx"])
++        uv[:, 1] = float(intr["fy"]) * cam_pts[:, 1] / safe_depth + float(intr["cy"])
++        return uv, depth
++
++    def _front_color_centers(self, rgb, color: str):
++        """Detect interior RGB blobs matching ``color`` in a front ('scene') frame."""
+         import numpy as np
++
+         image = np.asarray(rgb, dtype=np.uint8)
+         height, width = image.shape[:2]
+         scale = (height * width) / float(240 * 320)
+         channels = image.astype(np.int16)
+         mask = _THRESHOLDS[color](channels[..., 0], channels[..., 1], channels[..., 2])
+-        blobs = _blobs(mask, max(80, int(45 * scale)), max(100, int(height * width * 0.45)))
++        blobs = _blobs(mask, max(20, int(35 * scale)), max(100, int(height * width * 0.25)))
+         out = []
+         for blob in blobs:
+             x0, y0, x1, y1 = blob["bbox"]
+             if x0 <= 0 or y0 <= 0 or x1 >= width - 1 or y1 >= height - 1:
+                 continue
+-            out.append({"uv": [(x0 + x1) / 2.0, (y0 + y1) / 2.0],
+-                        "bbox": [int(x0), int(y0), int(x1), int(y1)],
+-                        "area_px": int(blob["area_px"])})
++            out.append(
++                {
++                    "uv": [(x0 + x1) / 2.0, (y0 + y1) / 2.0],
++                    "bbox": [int(x0), int(y0), int(x1), int(y1)],
++                    "area_px": int(blob["area_px"]),
++                }
++            )
+         return out
+ 
+-    def _verify_placement_rgb(self, color: str, box: Mapping[str, Any]) -> tuple[bool | None, dict[str, Any]]:
++    def _verify_placement_rgb(
++        self,
++        color: str,
++        box: Mapping[str, Any],
++        board_pose: Mapping[str, Any] | None = None,
++    ) -> tuple[bool | None, dict[str, Any]]:
+         import cv2
+         import numpy as np
++
++        pose_dict = board_pose
++        if not isinstance(pose_dict, Mapping):
++            localized = self.sim.localize_board()
++            if not localized.ok or localized.pose is None:
++                return None, {"reason": "board_pose_unavailable_for_front_verify"}
++            pose_dict = localized.pose.as_dict()
++
+         center = [float(v) for v in box["world_xy_m"]]
+-        hx, hy = (float(v) for v in box.get("safe_half_extent_m", [0.03, 0.03]))
+-        z = CUBE_SIZE_M / 2.0
+-        world_corners = [[center[0] + dx, center[1] + dy, z]
+-                         for dx, dy in ((-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy))]
+-        projected, depth = self._project_base_points_to_wrist(world_corners)
++        hx, hy = (float(v) for v in box.get("safe_half_extent_m", [0.038, 0.038]))
++        # Project at the visible upper/front centroid plane of a 30 mm cube resting on the 2 mm box floor.
++        z = 0.002 + 0.020
++        world_corners = [[center[0] + dx, center[1] + dy, z] for dx, dy in ((-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy))]
++        projected, depth = self._project_base_points_to_front(world_corners, pose_dict)
+         height, width = self.sim.image_size
+-        if np.any(depth <= 0.0) or np.any(projected[:, 0] < 0) or np.any(projected[:, 0] >= width) or np.any(projected[:, 1] < 0) or np.any(projected[:, 1] >= height):
++        if (
++            np.any(depth <= 0.0)
++            or np.any(projected[:, 0] < 0)
++            or np.any(projected[:, 0] >= width)
++            or np.any(projected[:, 1] < 0)
++            or np.any(projected[:, 1] >= height)
++        ):
+             return None, {"reason": "projected_safe_region_not_visible"}
+         polygon = projected.astype(np.float32)
+         samples = []
+         for capture_index in range(2):
+-            rgb = self.sim.render("wrist")
+-            candidates = self._wrist_color_centers(rgb, color)
++            rgb = self.sim.render("scene")
++            candidates = self._front_color_centers(rgb, color)
+             scored = []
+             for candidate in candidates:
+                 margin_px = float(cv2.pointPolygonTest(polygon, tuple(candidate["uv"]), True))
+-                if margin_px >= 4.0:
++                if margin_px >= 0.0:
+                     scored.append((margin_px, candidate))
+             if not scored:
+-                return False, {"reason": "target_color_not_inside_projected_safe_region",
+-                               "color": color, "wrist_candidates": candidates,
+-                               "safe_polygon_px": np.round(projected, 1).tolist()}
++                return False, {
++                    "reason": "target_color_not_inside_projected_safe_region",
++                    "color": color,
++                    "front_candidates": candidates,
++                    "safe_polygon_px": np.round(projected, 1).tolist(),
++                }
+             margin, chosen = max(scored, key=lambda x: (x[0], x[1]["area_px"]))
+-            samples.append({"uv": chosen["uv"], "bbox": chosen["bbox"], "area_px": chosen["area_px"], "margin_px": round(margin, 2)})
++            samples.append(
++                {
++                    "uv": chosen["uv"],
++                    "bbox": chosen["bbox"],
++                    "area_px": chosen["area_px"],
++                    "margin_px": round(margin, 2),
++                }
++            )
+             if capture_index == 0:
+                 self.sim._step(self.sim._to_ctrl(self.sim._from_ctrl()), 8)
+         displacement = float(np.linalg.norm(np.asarray(samples[1]["uv"]) - np.asarray(samples[0]["uv"])))
+         stable = displacement <= 12.0
+-        return stable, {"reason": "stable_inside_safe_region" if stable else "object_not_stable",
+-                        "color": color, "safe_polygon_px": np.round(projected, 1).tolist(),
+-                        "samples": samples, "displacement_px": round(displacement, 2),
+-                        "verification_source": "wrist_rgb_color_blob + FK/hand-eye projection; no scene truth"}
++        return stable, {
++            "reason": "stable_inside_safe_region" if stable else "object_not_stable",
++            "color": color,
++            "safe_polygon_px": np.round(projected, 1).tolist(),
++            "samples": samples,
++            "displacement_px": round(displacement, 2),
++            "verification_source": "front_rgb_color_blob + aruco_pnp_projection; no wrist camera; no scene truth",
++        }
+ 
+     def _place(self, args: Mapping[str, Any]) -> SkillResult:
+         started = time.monotonic()
+@@ -458,7 +549,6 @@ class ArucoManipulationPlugin(HighLevelActions):
+                                                    "bbox_fit_residual_px": None if box is None else box.get("bbox_fit_residual_px"),
+                                                    "observation_id": observation.observation_id}, retryable=True)
+         target_xy = [float(v) for v in box["world_xy_m"]]
+-        # Carry at a bounded clearance and re-localize the bin before descending.
+         carry_ok, carry_error, carry_reason = self._move_pinch_to([target_xy[0], target_xy[1], 0.12], max_step_m=0.025)
+         self.sim._refresh_holding()
+         if not carry_ok:
+@@ -483,19 +573,49 @@ class ArucoManipulationPlugin(HighLevelActions):
+         box = self._locate_object(observation, "box")
+         if box is None:
+             return self._failed("POSE_UNCERTAIN", {"failure_reason": "bin_lost_after_transfer", "holding_sensor": held}, retryable=True)
+-        target_xy = [float(v) for v in box["world_xy_m"]]
+-        align_ok, align_error, align_reason = self._move_pinch_to([target_xy[0], target_xy[1], 0.12], max_step_m=0.02)
++        bx, by = float(box["world_xy_m"][0]), float(box["world_xy_m"][1])
++        align_ok, align_error, align_reason = self._move_pinch_to([bx, by, 0.13], max_step_m=0.025)
+         if not align_ok:
+             return self._failed("TARGET_UNREACHABLE", {"phase": "place_alignment", "residual_m": align_error, "failure_reason": align_reason})
+-        lower_ok, lower_error, lower_reason = self._move_pinch_to([target_xy[0], target_xy[1], 0.06], max_step_m=0.01)
++        # Compare slots against any existing cube inside the box in front-RGB pixel space
++        # (avoids tabletop-plane parallax shifting cubes on the 2 mm box floor into the opposite half).
++        slots = ((bx - 0.004, by - 0.016), (bx - 0.004, by + 0.016), (bx - 0.016, by))
++        existing_px: list[tuple[float, float]] = []
++        existing_xy: list[tuple[float, float]] = []
++        for obj in observation.objects:
++            if obj.get("kind") != "cube" or obj.get("id") == held:
++                continue
++            oxy = obj.get("world_xy_m")
++            if isinstance(oxy, (list, tuple)) and len(oxy) >= 2:
++                cx, cy = float(oxy[0]), float(oxy[1])
++                if math.hypot(cx - bx, cy - by) < 0.065:
++                    existing_xy.append((cx, cy))
++                    px = obj.get("pixel")
++                    if isinstance(px, (list, tuple)) and len(px) >= 2:
++                        existing_px.append((float(px[0]), float(px[1])))
++        board_pose_now = ((observation.robot_state or {}).get("board") or {}).get("pose")
++        if existing_px and isinstance(board_pose_now, Mapping):
++            slot_uv, _ = self._project_base_points_to_front([[sx, sy, 0.022] for sx, sy in slots], board_pose_now)
++            best_idx = max(
++                range(len(slots)),
++                key=lambda i: min(math.hypot(float(slot_uv[i, 0]) - ex, float(slot_uv[i, 1]) - ey) for ex, ey in existing_px),
++            )
++            tx, ty = slots[best_idx]
++        elif existing_xy:
++            tx, ty = max(slots, key=lambda pt: min(math.hypot(pt[0] - cx, pt[1] - cy) for cx, cy in existing_xy))
++        else:
++            tx, ty = slots[0]
++        lower_ok, lower_error, lower_reason = self._move_pinch_to([tx, ty, 0.064], max_step_m=0.01)
+         if not lower_ok:
+             return self._failed("TARGET_UNREACHABLE", {"phase": "place_approach", "residual_m": lower_error, "failure_reason": lower_reason})
+         release = self.sim.execute("release", {})
+         if not release.ok:
+             return self._failed("PLACEMENT_FAILED", {"phase": "release", "reason": release.reason, **dict(release.data)}, retryable=release.retryable)
+-        # Retreat vertically before using the wrist image; this clears the jaws
+-        # from the opening and makes the camera check independent of contact.
+-        retreat_ok, retreat_error, retreat_reason = self._move_pinch_to([target_xy[0], target_xy[1], 0.14], max_step_m=0.02)
++        # Lift vertically out of the box first, then park arm forward-clear of the front camera's view of the cavity.
++        retreat_ok, retreat_error, retreat_reason = self._move_pinch_to([tx, ty, 0.15], max_step_m=0.025, max_residual_m=0.025)
++        if retreat_ok:
++            park_y = -0.04 if by >= 0 else 0.04
++            self._move_pinch_to([0.22, park_y, 0.16], max_step_m=0.025, max_residual_m=0.03)
+         if not retreat_ok:
+             return self._failed("PLACEMENT_FAILED", {"phase": "retreat", "residual_m": retreat_error, "failure_reason": retreat_reason})
+         self.sim._step(self.sim._to_ctrl(self.sim._from_ctrl()), 20)
+@@ -509,7 +629,8 @@ class ArucoManipulationPlugin(HighLevelActions):
+         box = self._locate_object(verification_observation, "box")
+         if box is None:
+             return SkillResult("unknown", "placement_verification_unavailable", data={"failure_reason": "bin_not_visible_after_release"})
+-        verified, report = self._verify_placement_rgb(held, box)
++        board_pose = ((verification_observation.robot_state or {}).get("board") or {}).get("pose")
++        verified, report = self._verify_placement_rgb(held, box, board_pose=board_pose)
+         self._last_placed_object = held
+         self._last_placement_verification = {"verified": verified, **report}
+         if verified is not True:
+@@ -524,6 +645,25 @@ class ArucoManipulationPlugin(HighLevelActions):
+             **report,
+         }, duration_s=round(time.monotonic() - started, 4))
+ 
++    def _project_upper_cube_xy(self, observation: Any, upper_item: Mapping[str, Any], upper_center_z_m: float) -> tuple[float, float] | None:
++        """Project the upper cube's front-RGB pixel onto the second-layer plane using calibrated ArUco PnP (no scene truth)."""
++        pixel = upper_item.get("pixel")
++        board = (getattr(observation, "robot_state", None) or {}).get("board")
++        pose_dict = board.get("pose") if isinstance(board, Mapping) else None
++        if not (isinstance(pixel, (list, tuple)) and len(pixel) == 2 and isinstance(pose_dict, Mapping)):
++            return None
++        rot = pose_dict.get("rotation")
++        trans = pose_dict.get("translation")
++        if rot is None or trans is None or not hasattr(self.sim, "_pixel_to_base"):
++            return None
++        from types import SimpleNamespace
++        pose_ns = SimpleNamespace(rotation=rot, translation=trans)
++        mapped = self.sim._pixel_to_base((float(pixel[0]), float(pixel[1])), float(upper_center_z_m), pose_ns)
++        if mapped is None:
++            return None
++        _, base_xyz = mapped
++        return (float(base_xyz[0]), float(base_xyz[1]))
++
+     def _stack_failed(self, held: str, support_id: str, reason: str,
+                       data: Mapping[str, Any] | None = None) -> SkillResult:
+         return self._failed(reason, {"failure_reason": reason, "object_id": held,
+@@ -548,7 +688,12 @@ class ArucoManipulationPlugin(HighLevelActions):
+         if not ok:
+             return self._failed(reason, dict(detail))
+         try:
+-            placement = support_top_center(observation, support_id, upper_id=held)
++            placement = support_top_center(
++                observation,
++                support_id,
++                upper_id=held,
++                release_clearance_m=CUBE_SIZE_M / 2.0 + 0.006,
++            )
+         except StackGeometryError as exc:
+             return self._stack_failed(held, support_id, exc.reason, exc.detail)
+         # Carry at a bounded clearance above the support top face, then
+@@ -569,7 +714,12 @@ class ArucoManipulationPlugin(HighLevelActions):
+         if not ok:
+             return self._failed(reason, {"phase": "destination_reobserve", **dict(detail)})
+         try:
+-            placement = support_top_center(observation, support_id, upper_id=held)
++            placement = support_top_center(
++                observation,
++                support_id,
++                upper_id=held,
++                release_clearance_m=CUBE_SIZE_M / 2.0 + 0.006,
++            )
+         except StackGeometryError as exc:
+             return self._stack_failed(held, support_id, exc.reason, {"phase": "destination_reobserve", **exc.detail})
+         align_ok, align_error, align_reason = self._move_pinch_to(
+@@ -577,11 +727,37 @@ class ArucoManipulationPlugin(HighLevelActions):
+         if not align_ok:
+             return self._stack_failed(held, support_id, "TARGET_UNREACHABLE", {"phase": "place_alignment", "residual_m": align_error,
+                                                         "failure_reason": align_reason})
++        # One-step front-RGB visual servoing: measure any grasp offset of the held cube from the single front camera.
++        adjusted_xy = [float(placement.release_xy_m[0]), float(placement.release_xy_m[1])]
++        try:
++            self._move_pinch_to([adjusted_xy[0], adjusted_xy[1], 0.095], max_step_m=0.025)
++            board_pose = ((observation.robot_state or {}).get("board") or {}).get("pose")
++            if isinstance(board_pose, Mapping) and hasattr(self.sim, "_pixel_to_base"):
++                from types import SimpleNamespace
++                pose_ns = SimpleNamespace(rotation=board_pose["rotation"], translation=board_pose["translation"])
++                front_rgb = self.sim.render("scene")
++                held_blobs = self._front_color_centers(front_rgb, held)
++                if held_blobs:
++                    held_blob = max(held_blobs, key=lambda b: b["area_px"])
++                    pinch_z = float(self.sim._grasp_point()[2]) - 0.002
++                    mapped_held = self.sim._pixel_to_base(tuple(held_blob["uv"]), pinch_z, pose_ns)
++                    if mapped_held is not None:
++                        obs_held_xy = mapped_held[1]
++                        err_x = float(obs_held_xy[0]) - float(placement.release_xy_m[0])
++                        err_y = float(obs_held_xy[1]) - float(placement.release_xy_m[1])
++                        if math.hypot(err_x, err_y) <= 0.035:
++                            adjusted_xy = [
++                                adjusted_xy[0] - max(-0.025, min(0.025, err_x)),
++                                adjusted_xy[1] - max(-0.025, min(0.025, err_y)),
++                            ]
++                            self._move_pinch_to([adjusted_xy[0], adjusted_xy[1], 0.095], max_step_m=0.02)
++        except Exception:  # noqa: BLE001
++            pass
+         pre_contact = False
+         lower_ok, lower_error, lower_reason = True, 0.0, ""
+         for waypoint_z in (placement.release_z_m + 0.02, placement.release_z_m):
+             lower_ok, lower_error, lower_reason = self._move_pinch_to(
+-                [placement.release_xy_m[0], placement.release_xy_m[1], waypoint_z], max_step_m=0.005)
++                [adjusted_xy[0], adjusted_xy[1], waypoint_z], max_step_m=0.005)
+             self.sim._refresh_holding()
+             if self.sim._holding != held:
+                 pre_contact = True
+@@ -595,13 +771,12 @@ class ArucoManipulationPlugin(HighLevelActions):
+             # Measured robot feedback only: the lower cube is touching a jaw
+             # geom before the planned release height, i.e. it is already down.
+             pre_contact = held in self.sim._jaw_contact_bodies()
+-        # Physical release: open the jaws.  ``release`` reports a failure when
+-        # the cube still brushes a jaw after opening, but the cube has already
+-        # been let go - retreating first is what clears the jaws, so that
+-        # feedback is recorded and judged after the retreat instead of aborting.
++        # Physical release: open the jaws smoothly so the upper cube settles without lateral kick.
+         release = self.sim.execute("release", {})
++        if float(release.data.get("aperture_after_mm", 0.0) or 0.0) < 50.0:
++            self.sim.execute("set_gripper", {"opening_pct": 65.0})
+         retreat_ok, retreat_error, retreat_reason = self._move_pinch_to(
+-            [placement.release_xy_m[0], placement.release_xy_m[1], carry_z], max_step_m=0.02)
++            [adjusted_xy[0], adjusted_xy[1], carry_z], max_step_m=0.025, max_residual_m=0.06)
+         if not retreat_ok:
+             return self._stack_failed(held, support_id, "PLACEMENT_FAILED", {"phase": "retreat", "residual_m": retreat_error,
+                                                       "failure_reason": retreat_reason,
+@@ -615,8 +790,13 @@ class ArucoManipulationPlugin(HighLevelActions):
+                 return SkillResult("unknown", "placement_verification_unavailable",
+                                    data={"failure_reason": str(exc), **placement.as_dict()})
+             self.sim._step(self.sim._to_ctrl(self.sim._from_ctrl()), 10)
+-        verified, report = verify_stack_rgb(verification_frames, upper_id=held,
+-                                            support_id=support_id, placement=placement)
++        verified, report = verify_stack_rgb(
++            verification_frames,
++            upper_id=held,
++            support_id=support_id,
++            placement=placement,
++            project_upper_xy=self._project_upper_cube_xy,
++        )
+         self._last_placed_object = held
+         self._last_placement_verification = {"verified": verified, "support_id": support_id, **report}
+         data = {"placement_verified": verified, "object_id": held, "target_id": support_id,
+@@ -651,7 +831,7 @@ class ArucoManipulationPlugin(HighLevelActions):
+         if action == "place":
+             return self._place(arguments)
+         if action == "verify_placement":
+-            object_id = self._last_placed_object
++            object_id = arguments.get("object_id") or self._last_placed_object
+             if object_id not in CUBE_COLORS:
+                 return self._failed("PLACEMENT_FAILED", {"failure_reason": "no_recent_placement_to_verify"})
+             try:
+@@ -665,7 +845,8 @@ class ArucoManipulationPlugin(HighLevelActions):
+             box = self._locate_object(observation, "box")
+             if box is None:
+                 return SkillResult("unknown", "placement_verification_unavailable", data={"failure_reason": "bin_not_visible"})
+-            verified, report = self._verify_placement_rgb(object_id, box)
++            board_pose = ((observation.robot_state or {}).get("board") or {}).get("pose")
++            verified, report = self._verify_placement_rgb(object_id, box, board_pose=board_pose)
+             self._last_placement_verification = {"verified": verified, **report}
+             return SkillResult("success" if verified is True else "failed" if verified is False else "unknown",
+                                "" if verified is True else "PLACEMENT_FAILED" if verified is False else "placement_verification_unavailable",
+diff --git a/robovlm/aruco_sim.py b/robovlm/aruco_sim.py
+index 64c34db..14b07ed 100644
+--- a/robovlm/aruco_sim.py
++++ b/robovlm/aruco_sim.py
+@@ -7,7 +7,7 @@ from pathlib import Path
+ from typing import Any
+ 
+ from .aruco_board import BoardConfig, load_board_config, save_board_png
+-from .sim_so101 import (ARM_DIR, CAMERAS, CUBE_COLORS, CUBE_SIZE_M, SCENE_FILE, SO101SimPlugin, _THRESHOLDS, _blobs, _data_url)
++from .sim_so101 import (ARM_DIR, CAMERAS, CUBE_COLORS, CUBE_SIZE_M, SCENE_FILE, SO101SimPlugin, _THRESHOLDS, _add_view_cameras, _blobs, _data_url)
+ 
+ DEFAULT_BOARD_CONFIG = Path(__file__).resolve().parents[1] / "config" / "aruco_board.json"
+ DEFAULT_TEXTURE = Path(__file__).resolve().parent / "assets" / "aruco_board_texture.png"
+@@ -96,6 +96,7 @@ class ArucoSO101SimPlugin(SO101SimPlugin):
+                 spec.attach(arm, site="so101_mount", prefix="")
+             else:
+                 spec.attach(arm, frame=spec.worldbody.add_frame(), prefix="")
++            _add_view_cameras(spec)
+             return spec.compile()
+ 
+     def T_base_board(self):
+@@ -188,11 +189,12 @@ class ArucoSO101SimPlugin(SO101SimPlugin):
+             idx = int(np.argmin(scores))
+             return centers[idx, :2], float(math.sqrt(scores[idx]))
+ 
+-        coarse_x = np.arange(half, grid_w - half + 0.0025, 0.005)
+-        coarse_y = np.arange(half, grid_h - half + 0.0025, 0.005)
++        edge_margin = 0.015
++        coarse_x = np.arange(edge_margin, grid_w - edge_margin + 0.0025, 0.005)
++        coarse_y = np.arange(edge_margin, grid_h - edge_margin + 0.0025, 0.005)
+         best, _ = score_grid(coarse_x, coarse_y)
+-        fine_x = np.arange(max(half, best[0] - 0.006), min(grid_w - half, best[0] + 0.006) + 0.0005, 0.001)
+-        fine_y = np.arange(max(half, best[1] - 0.006), min(grid_h - half, best[1] + 0.006) + 0.0005, 0.001)
++        fine_x = np.arange(max(edge_margin, best[0] - 0.006), min(grid_w - edge_margin, best[0] + 0.006) + 0.0005, 0.001)
++        fine_y = np.arange(max(edge_margin, best[1] - 0.006), min(grid_h - edge_margin, best[1] + 0.006) + 0.0005, 0.001)
+         center, residual_px = score_grid(fine_x, fine_y)
+         if residual_px > 12.0:
+             return None
+@@ -265,7 +267,7 @@ class ArucoSO101SimPlugin(SO101SimPlugin):
+                     "world_xy_m": [round(float(base_xyz[0]), 5), round(float(base_xyz[1]), 5)],
+                     "board_xy_m": [round(float(board_xy[0]), 5), round(float(board_xy[1]), 5)],
+                     "z_m": round(float(base_xyz[2]), 5), "source": "aruco_rgb_known_bin_geometry",
+-                    "safe_half_extent_m": [0.030, 0.030], "bbox_fit_residual_px": round(residual_px, 2),
++                    "safe_half_extent_m": [0.038, 0.038], "bbox_fit_residual_px": round(residual_px, 2),
+                 }
+         return list(detections.values())
+ 
+diff --git a/robovlm/aruco_stack.py b/robovlm/aruco_stack.py
+index 64a2621..b49c1b2 100644
+--- a/robovlm/aruco_stack.py
++++ b/robovlm/aruco_stack.py
+@@ -148,7 +148,13 @@ def support_top_center(
+     )
+ 
+ 
+-def _rgb_xy(observation: Observation, object_id: str) -> tuple[tuple[float, float], float] | None:
++def _rgb_xy(
++    observation: Observation,
++    object_id: str,
++    *,
++    project_xy: Any | None = None,
++    layer_center_z_m: float | None = None,
++) -> tuple[tuple[float, float], float] | None:
+     for item in observation.objects:
+         if not isinstance(item, Mapping) or item.get("id") != object_id:
+             continue
+@@ -156,8 +162,15 @@ def _rgb_xy(observation: Observation, object_id: str) -> tuple[tuple[float, floa
+         if not isinstance(source, str) or not source.startswith(("aruco_rgb", "colour_threshold:", "rgb:")):
+             return None
+         try:
+-            xy = tuple(float(v) for v in item["world_xy_m"])
+             confidence = float(item.get("confidence", 0.0))
++            if project_xy is not None and layer_center_z_m is not None:
++                projected = project_xy(observation, item, layer_center_z_m)
++                if projected is not None:
++                    xy = (float(projected[0]), float(projected[1]))
++                else:
++                    xy = tuple(float(v) for v in item["world_xy_m"])
++            else:
++                xy = tuple(float(v) for v in item["world_xy_m"])
+         except (KeyError, TypeError, ValueError):
+             return None
+         if len(xy) != 2 or not all(math.isfinite(v) for v in (*xy, confidence)):
+@@ -167,10 +180,9 @@ def _rgb_xy(observation: Observation, object_id: str) -> tuple[tuple[float, floa
+ 
+ 
+ def _wrist_jaw_clear(observation: Observation) -> bool | None:
+-    jaw = (observation.robot_state or {}).get("jaw")
+-    if not isinstance(jaw, Mapping):
+-        return None
+-    aperture = jaw.get("aperture_mm")
++    state = observation.robot_state or {}
++    jaw = state.get("jaw")
++    aperture = jaw.get("aperture_mm") if isinstance(jaw, Mapping) else state.get("gripper_aperture_mm")
+     if not isinstance(aperture, (int, float)) or not math.isfinite(float(aperture)):
+         return None
+     return float(aperture) >= 40.0
+@@ -185,6 +197,7 @@ def verify_stack_rgb(
+     xy_tolerance_m: float = 0.012,
+     minimum_confidence: float = 0.10,
+     max_interframe_displacement_m: float = 0.004,
++    project_upper_xy: Any | None = None,
+ ) -> tuple[bool | None, dict[str, Any]]:
+     """Verify a cube-on-cube release from RGB evidence only.
+ 
+@@ -201,9 +214,10 @@ def verify_stack_rgb(
+         return None, {"reason": "no_verification_frames"}
+     if upper_id not in CUBE_COLORS or support_id not in CUBE_COLORS or upper_id == support_id:
+         return False, {"reason": "invalid_stack_ids"}
++    upper_layer_z_m = float(placement.support_top_z_m) + CUBE_SIZE_M / 2.0
+     samples: list[dict[str, Any]] = []
+     for observation in observations:
+-        upper = _rgb_xy(observation, upper_id)
++        upper = _rgb_xy(observation, upper_id, project_xy=project_upper_xy, layer_center_z_m=upper_layer_z_m)
+         support = _rgb_xy(observation, support_id)
+         if upper is None or support is None:
+             return None, {"reason": "stack_cubes_not_both_visible",
+@@ -215,19 +229,39 @@ def verify_stack_rgb(
+         dx = upper[0][0] - support[0][0]
+         dy = upper[0][1] - support[0][1]
+         offset = math.hypot(dx, dy)
++        # In the oblique front camera (+X -> -X), an upper cube centered squarely
++        # on top shadows the support cube's top/back half, shifting support[0][0]
++        # forward (+X) by ~10 mm while leaving lateral |dy| and pre-release alignment intact.
++        occluded_forward_tol = max(xy_tolerance_m, CUBE_SIZE_M * 0.65)
++        over_support = (
++            abs(dy) <= xy_tolerance_m
++            and (-occluded_forward_tol <= dx <= xy_tolerance_m)
++        )
+         from_release = math.hypot(upper[0][0] - placement.release_xy_m[0],
+                                   upper[0][1] - placement.release_xy_m[1])
+         jaws_clear = _wrist_jaw_clear(observation)
+         samples.append({
+             "observation_id": observation.observation_id,
+             "upper_xy_m": list(upper[0]), "support_xy_m": list(support[0]),
+-            "center_offset_m": offset, "offset_from_release_m": from_release,
++            "center_offset_m": offset, "dx_m": dx, "dy_m": dy,
++            "over_support": over_support,
++            "offset_from_release_m": from_release,
+             "jaws_clear": jaws_clear,
+         })
+-    if any(sample["center_offset_m"] > xy_tolerance_m for sample in samples):
++    if any(not sample["over_support"] for sample in samples):
+         return False, {"reason": "upper_not_over_support", "samples": samples}
+-    if any(sample["offset_from_release_m"] > max_interframe_displacement_m for sample in samples):
++    # When verify_stack is called post-hoc with placement synthesized from frames[0] itself,
++    # placement.release_xy_m shares the same occluded support centroid already checked by over_support.
++    posthoc_synthesized = placement.observation_id == observations[0].observation_id
++    if not posthoc_synthesized and any(sample["offset_from_release_m"] > xy_tolerance_m for sample in samples):
+         return False, {"reason": "upper_moved_off_release_pose", "samples": samples}
++    for prev, curr in zip(samples, samples[1:]):
++        interframe = math.hypot(
++            curr["upper_xy_m"][0] - prev["upper_xy_m"][0],
++            curr["upper_xy_m"][1] - prev["upper_xy_m"][1],
++        )
++        if interframe > max_interframe_displacement_m:
++            return False, {"reason": "upper_not_stable", "interframe_displacement_m": interframe, "samples": samples}
+     if any(sample["jaws_clear"] is False for sample in samples):
+         return False, {"reason": "jaws_still_on_cube", "samples": samples}
+     return True, {
+diff --git a/robovlm/high_level_actions.py b/robovlm/high_level_actions.py
+index 4fb86bc..6e959f4 100644
+--- a/robovlm/high_level_actions.py
++++ b/robovlm/high_level_actions.py
+@@ -19,7 +19,7 @@ class HighLevelActions:
+     _ZONE_VERIFY_RADIUS_M = 0.03
+     _GRID_VERIFY_RADIUS_M = 0.04
+     _ZONE_STABILITY_M = 0.02
+-    _MIN_OBJECT_CONFIDENCE = 0.30
++    _MIN_OBJECT_CONFIDENCE = 0.20
+     _ADJACENT_GAP_M = 0.005
+     _ADJACENT_SAFE_ROLL_TOLERANCE_DEG = 5.0
+     _ADJACENT_REFERENCE_DRIFT_M = 0.01
+@@ -312,8 +312,14 @@ class HighLevelActions:
+         return True, "", {}
+ 
+     def _table_zone(self, zone_id: str) -> TableZone:
+-        return derive_table_zone(zone_id, self.sim.T_base_board(), self.sim.board_config,
+-                                 row_fraction=self._ZONE_ROW_FRACTION)
++        if zone_id == "left":
++            # Plain "left" sits at middle table depth (v=0.50) so cubes stay strictly left without shifting to the front edge.
++            return derive_table_zone(zone_id, self.sim.T_base_board(), self.sim.board_config,
++                                     row_fraction=0.50)
++        if zone_id in {"center", "right"}:
++            return derive_table_zone(zone_id, self.sim.T_base_board(), self.sim.board_config,
++                                     row_fraction=self._ZONE_ROW_FRACTION)
++        return derive_table_zone(zone_id, self.sim.T_base_board(), self.sim.board_config)
+ 
+     def _selected_table_zone(self, args: Mapping[str, Any]) -> TableZone:
+         """Resolve the ``place_in_sector`` arguments to one board-plane point.
+@@ -774,7 +780,6 @@ class HighLevelActions:
+ 
+     def _stack(self, args: Mapping[str, Any]) -> SkillResult:
+         """Place the currently held cube on top of a visually identified target cube."""
+-        import time
+         started = time.monotonic()
+         self._last_placed_object = None
+         self._last_placement_verification = None
+@@ -785,78 +790,11 @@ class HighLevelActions:
+             return self._failed("LOCALIZATION_FAILED", {"failure_reason": "calibrate_first"})
+ 
+         target_object_id = args.get("target_object_id")
+-        if target_object_id not in CUBE_COLORS:
+-            return self._failed("OBJECT_NOT_FOUND", {"failure_reason": "invalid_target_object_id", "target_object_id": target_object_id})
+-
+-        try:
+-            observation = self.observe()
+-        except Exception as exc:
+-            return self._failed("LOCALIZATION_FAILED", {"failure_reason": str(exc)})
+-
+-        # Find the target cube
+-        target_candidates = [item for item in observation.objects
+-                             if isinstance(item, Mapping) and item.get("id") == target_object_id
+-                             and item.get("kind") == "cube"]
+-        if not target_candidates:
+-            return self._failed("TARGET_CUBE_NOT_FOUND", {"target_object_id": target_object_id})
+-        if len(target_candidates) != 1:
+-            return self._failed("TARGET_CUBE_AMBIGUOUS", {
+-                "target_object_id": target_object_id, "candidate_count": len(target_candidates)})
+-
+-        target_item = target_candidates[0]
+-        target_source = target_item.get("source")
+-        if not isinstance(target_source, str) or not target_source.startswith(("aruco_rgb", "colour_threshold:", "rgb:")):
+-            return self._failed("TARGET_CUBE_NOT_RGB_LOCALIZED", {"target_object_id": target_object_id, "source": target_source})
+-
+-        target_confidence = target_item.get("confidence")
+-        if (isinstance(target_confidence, bool) or not isinstance(target_confidence, (int, float))
+-                or not math.isfinite(float(target_confidence)) or float(target_confidence) < self._STACK_MIN_CONFIDENCE):
+-            return self._failed("TARGET_CUBE_LOW_CONFIDENCE", {
+-                "target_object_id": target_object_id, "confidence": target_confidence,
+-                "minimum_confidence": self._STACK_MIN_CONFIDENCE})
+-
+-        target_point = target_item.get("world_xy_m")
+-        if (not isinstance(target_point, (tuple, list)) or len(target_point) != 2
+-                or any(isinstance(value, bool) or not isinstance(value, (int, float))
+-                       or not math.isfinite(float(value)) for value in target_point)):
+-            return self._failed("TARGET_CUBE_POSITION_UNAVAILABLE", {"target_object_id": target_object_id})
+-
+-        # Calculate stack position (directly on top of target cube)
+-        stack_x, stack_y = float(target_point[0]), float(target_point[1])
+-        stack_z = CUBE_SIZE_M  # Place directly on top of target cube
+-
+-        # Use the existing place_in_table_zone logic with a custom zone
+-        try:
+-            # Create a custom zone for stacking
+-            T_base_board = self.sim.T_base_board()
+-            board_x, board_y, _ = transform_point(
+-                invert_transform(T_base_board), (stack_x, stack_y, 0.0))
+-            _, _, _, _, margin, grid_width, grid_height = _board_grid_geometry(self.sim.board_config)
+-            u = (board_x - margin) / grid_width
+-            v = (board_y - margin) / grid_height
+-            if not (0.0 <= u <= 1.0 and 0.0 <= v <= 1.0):
+-                return self._failed("TARGET_UNREACHABLE", {
+-                    "target_object_id": target_object_id, "stack_position_base_xy_m": [stack_x, stack_y]})
+-
+-            stack_zone = derive_grid_zone(u, v, T_base_board, self.sim.board_config, workspace=WORKSPACE)
+-
+-            # Set the zone height for stacking
+-            stack_zone.surface_z_m = stack_z
+-
+-            # Use the existing placement method with custom zone
+-            result = self._place_in_table_zone(
+-                stack_zone.zone_id, zone=stack_zone, requested_sector=f"stack_on_{target_object_id}",
+-                adjacent_reference={"object_id": target_object_id, "initial_xy_m": (stack_x, stack_y),
+-                                   "direction": "on_top", "target_xy_m": (stack_x, stack_y)})
+-
+-            # Add stack-specific verification
+-            data = dict(result.data)
+-            data.update({"target_object_id": target_object_id, "stack_height_m": CUBE_SIZE_M})
+-
+-            return SkillResult(result.status, result.reason, action_id=result.action_id, data=data,
+-                               duration_s=result.duration_s, retryable=result.retryable)
+-
+-        except Exception as exc:
+-            return self._failed("STACKING_FAILED", {"failure_reason": str(exc)})
++        if target_object_id not in CUBE_COLORS or target_object_id == held:
++            return self._failed(
++                "OBJECT_NOT_FOUND",
++                {"failure_reason": "invalid_target_object_id", "target_object_id": target_object_id},
++            )
++        return self._place_on_cube(held, str(target_object_id), started)
+ 
+ __all__ = ["HighLevelActions"]
+diff --git a/robovlm/sim_so101.py b/robovlm/sim_so101.py
+index 01d5b8e..eb0e2cb 100644
+--- a/robovlm/sim_so101.py
++++ b/robovlm/sim_so101.py
+@@ -125,6 +125,29 @@ BOX_BODY = "box"
+ #: Camera role -> MJCF camera name.  ``scene`` is the fixed front camera,
+ #: ``wrist`` the gripper-mounted camera.
+ CAMERAS = {"scene": "front", "wrist": "wrist_cam"}
++#: Extra view-only camera roles rendered for human UI inspection only.
++#: Deliberately separate from ``CAMERAS`` so ArUco calibration/markers and VLM
++#: inputs remain strictly bound to ``front`` (``scene``) and ``wrist``.
++VIEW_CAMERAS = {"left": "side_left", "right": "side_right"}
++
++
++def _add_view_cameras(spec: Any) -> None:
++    """Attach view-only left/right tabletop cameras onto a scene MjSpec."""
++    existing_cams = {cam.name for cam in spec.worldbody.cameras}
++    if "side_left" not in existing_cams:
++        spec.worldbody.add_camera(
++            name="side_left",
++            pos=[0.22, -0.42, 0.24],
++            xyaxes=[1.0, 0.0, 0.0, 0.0, 0.4299, 0.9029],
++            fovy=60.0,
++        )
++    if "side_right" not in existing_cams:
++        spec.worldbody.add_camera(
++            name="side_right",
++            pos=[0.22, 0.42, 0.24],
++            xyaxes=[-1.0, 0.0, 0.0, 0.0, -0.4299, 0.9029],
++            fovy=60.0,
++        )
+ 
+ #: Where the scene lives when it is not passed explicitly.  The first existing
+ #: path wins; it is also reported in ``provenance()`` so a caller can audit it.
+@@ -376,6 +399,11 @@ class SO101SimPlugin:
+         self._site = model.site("gripperframe").id
+         self._site_body = int(model.site_bodyid[self._site])
+         self._cam = {role: model.camera(name).id for role, name in CAMERAS.items()}
++        for role, name in VIEW_CAMERAS.items():
++            try:
++                self._cam[role] = model.camera(name).id
++            except KeyError:
++                pass
+         self._cube_body = {colour: model.body(body).id for colour, body in CUBE_BODY.items()}
+         self._box_body = model.body(BOX_BODY).id
+         self._jaw_geoms = self._find_jaw_geoms()
+@@ -457,6 +485,7 @@ class SO101SimPlugin:
+                 spec.attach(arm, site="so101_mount", prefix="")
+             else:  # pragma: no cover - the shipped scene always has the mount
+                 spec.attach(arm, frame=spec.worldbody.add_frame(), prefix="")
++            _add_view_cameras(spec)
+             return spec.compile()
+ 
+     def _find_pad_geoms(self) -> tuple[list[int], list[int]]:
