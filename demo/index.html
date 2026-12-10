@@ -1230,10 +1230,10 @@
       // Smooth double-buffered loader for live 4 cameras (front, wrist, left, right)
       const ALL_CAMERAS = ["front", "wrist", "left", "right"];
       const camLoaders = {
-        front: { loading: false, pendingUrl: null, pendingLabel: null, currentUrl: null },
-        wrist: { loading: false, pendingUrl: null, pendingLabel: null, currentUrl: null },
-        left: { loading: false, pendingUrl: null, pendingLabel: null, currentUrl: null },
-        right: { loading: false, pendingUrl: null, pendingLabel: null, currentUrl: null },
+        front: { loading: false, pending: null, currentUrl: null },
+        wrist: { loading: false, pending: null, currentUrl: null },
+        left: { loading: false, pending: null, currentUrl: null },
+        right: { loading: false, pending: null, currentUrl: null },
       };
       let fullscreenMode = null; // null | "grid" | "front" | "wrist" | "left" | "right"
 
@@ -1438,14 +1438,14 @@
         };
       }
 
-      function loadCamSmooth(cam, url, label) {
+      function loadCamSmooth(cam, url, label, latestUrl) {
         const loader = camLoaders[cam];
         if (!loader) return;
         const { imgEl, phEl, lblEl } = camEls(cam);
         if (!imgEl || !phEl || !lblEl) return;
 
         if (!url) {
-          loader.pendingUrl = null;
+          loader.pending = null;
           loader.currentUrl = null;
           imgEl.style.display = "none";
           phEl.style.display = "block";
@@ -1464,10 +1464,16 @@
         };
 
         if (loader.loading) {
-          loader.pendingUrl = url;
-          loader.pendingLabel = label;
+          loader.pending = [url, label, latestUrl];
           return;
         }
+
+        const loadPending = () => {
+          loader.loading = false;
+          const pending = loader.pending;
+          loader.pending = null;
+          if (pending) loadCamSmooth(cam, ...pending);
+        };
 
         loader.loading = true;
         const pre = new Image();
@@ -1478,37 +1484,30 @@
           imgEl.style.display = "block";
           lblEl.textContent = label;
           applyUrlToFullscreen(url);
-          loader.loading = false;
-          if (loader.pendingUrl) {
-            const nextUrl = loader.pendingUrl;
-            const nextLbl = loader.pendingLabel;
-            loader.pendingUrl = null;
-            loader.pendingLabel = null;
-            loadCamSmooth(cam, nextUrl, nextLbl);
-          }
+          loadPending();
         };
         pre.onerror = () => {
+          if (latestUrl) {
+            url = latestUrl;
+            latestUrl = null;
+            label = "Live · последний доступный кадр";
+            pre.src = url;
+            return;
+          }
           if (!loader.currentUrl) {
             imgEl.style.display = "none";
             phEl.style.display = "block";
             phEl.textContent = "Кадр недоступен";
           }
-          loader.loading = false;
-          if (loader.pendingUrl) {
-            const nextUrl = loader.pendingUrl;
-            const nextLbl = loader.pendingLabel;
-            loader.pendingUrl = null;
-            loader.pendingLabel = null;
-            loadCamSmooth(cam, nextUrl, nextLbl);
-          }
+          loadPending();
         };
         pre.src = url;
       }
 
-      function showFrameImages(urlsByCam, label) {
+      function showFrameImages(urlsByCam, label, latestByCam = {}) {
         ALL_CAMERAS.forEach((cam) => {
           const url = urlsByCam && urlsByCam[cam] ? urlsByCam[cam] : null;
-          loadCamSmooth(cam, url, url ? label : "только ArUco");
+          loadCamSmooth(cam, url, url ? label : "только ArUco", latestByCam[cam]);
         });
       }
 
@@ -1555,10 +1554,13 @@
         const tStr = simTime !== undefined && simTime !== null ? `t=${Number(simTime).toFixed(2)}s` : `seq=${seq}`;
         const camList = Array.isArray(cameras) && cameras.length ? cameras : ALL_CAMERAS;
         const urls = {};
+        const latestUrls = {};
         camList.forEach((cam) => {
-          urls[cam] = `/api/runs/${runId}/frame/${cam}?seq=${seq}`;
+          const path = `/api/runs/${runId}/frame/${cam}`;
+          urls[cam] = `${path}?seq=${seq}`;
+          latestUrls[cam] = `${path}?live=${seq}`;
         });
-        showFrameImages(urls, `Live · ${tStr}`);
+        showFrameImages(urls, `Live · ${tStr}`, latestUrls);
         $("frameModeBadge").textContent = `Live · ${tStr} · ${label}`;
         if ($("fsStatusPill") && fullscreenMode) {
           $("fsStatusPill").textContent = $("frameModeBadge").textContent;

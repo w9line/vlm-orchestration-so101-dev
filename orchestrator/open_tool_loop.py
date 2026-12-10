@@ -57,9 +57,9 @@ OPEN_TOOL_SYSTEM_PROMPT = (
 TASK_DECOMPOSE_SYSTEM_PROMPT = (
     "You are Role 1 (decompose) of the 6-role SO-101 tabletop robotic arm orchestrator.\n"
     "Your job is to decompose ANY Russian or English user instruction into an ordered list of verifiable tabletop subtasks.\n"
-    "Available cubes on the table: red, green, blue, yellow.\n"
+    "Available cubes on the table: red, green, blue, yellow. ONLY ONE tray/box exists on the scene: the GREEN box/container (`box`).\n"
     "Available verifiable subtask kinds:\n"
-    '- "box": put a specific cube (`object_id`) into the green box/bin/container (`destination="box"`, `support_id=null`).\n'
+    '- "box": put a specific cube (`object_id`) into the GREEN box/bin/container (`destination="box"`, `support_id=null`).\n'
     '- "zone": move/place a specific cube (`object_id`) into a table zone (`destination="left"|"center"|"right"|"left_front"|"center_front"|"right_front"|"left_middle"|"center_middle"|"right_middle"|"left_back"|"center_back"|"right_back"`, `support_id=null`).\n'
     '  Depth orientation in the table view (robot base is at the BACK/FAR side, camera is at the FRONT/VIEWER edge):\n'
     '  * Use `"left"` / `"center"` / `"right"` for plain directions OR foreground/forward moves ("вперёд", "ближе к камере", "на передний край", "forward") because `center` (`v=0.90`) is the clear foreground row in front of the cubes.\n'
@@ -67,6 +67,7 @@ TASK_DECOMPOSE_SYSTEM_PROMPT = (
     '- "stack": place one specific cube (`object_id`) on top of another cube (`support_id`, `destination=null`).\n'
     "Rules:\n"
     '- If the instruction forbids or negates touching/moving cubes (e.g. "не трогай", "запрещаю", "оставь кубик в покое", "do not move", "leave every cube alone"), return status="negated" with subtasks=[].\n'
+    '- If the instruction asks to put a cube into a NON-GREEN box/container (e.g. "в красную коробку", "в синий контейнер", "red box", "blue bin") or references a non-existent object color (e.g. purple/white cube) that does not match `visible_objects`, return status="unsupported" with subtasks=[].\n'
     '- If the instruction is ambiguous about which cube to move or where to put it (e.g. "положи кубик рядом с жёлтым кубиком" without specifying which cube), return status="ambiguous" with subtasks=[].\n'
     '- If the instruction requests an unsupported free-form motion without a box/zone/stack goal (e.g. "подними руку", "помаши"), return status="unsupported" with subtasks=[].\n'
     "- If the instruction contains 1 to 6 clear sequential tasks (connected by 'и', 'а потом', 'затем', commas, 'and', 'then', etc.), decompose ALL of them in exact user order into `subtasks` (s1, s2, ...) and return status=\"ok\".\n"
@@ -1385,7 +1386,30 @@ def run_open_tool_loop(
                 if tp_obj["subtask_id"] != st_id:
                     return "stop", "stale_tool_plan", f"Role 2 (tool_plan) вернула subtask_id={tp_obj['subtask_id']} вместо {st_id}.", None
                 if tp_obj["status"] == "stop":
-                    return "stop", sanitize_code(tp_obj["reason"], "planner_stopped"), f"Role 2 (tool_plan) остановила {st_id}: {tp_obj['reason']}", None
+                    stop_reason = sanitize_code(tp_obj["reason"], "planner_stopped")
+                    if "already_completed" in stop_reason or "already_done" in stop_reason or "already_satisfied" in stop_reason:
+                        sub_ok_now, _, sub_info_now = _verify_open_tool_finish(
+                            instruction=instruction,
+                            plugin=plugin,
+                            allowed_map=all_specs_map,
+                            actions_executed=actions_executed,
+                            fresh_obs=_refresh_obs(),
+                            goal_override=st_goal,
+                        )
+                        if sub_ok_now:
+                            subtask_statuses[st_idx] = "completed"
+                            if active_st not in completed_subtasks:
+                                completed_subtasks.append(active_st)
+                            return "complete", "subtask_verified", "", sub_info_now
+                        if tool_replans_by_subtask.get(st_id, 0) < limits.max_tool_replans_per_subtask:
+                            replan_reason = (
+                                f"independent_verify_not_satisfied: {sub_info_now.get('detail')}; "
+                                "do not stop with already_completed — physically verify or re-place."
+                            )
+                            continue
+                        if actions_executed == 0:
+                            return "stop", "unverified_finish", f"Role 2 (tool_plan) остановила {st_id} ({tp_obj['reason']}) при 0 действиях.", sub_info_now
+                    return "stop", stop_reason, f"Role 2 (tool_plan) остановила {st_id}: {tp_obj['reason']}", None
                 tool_queue = list(tp_obj["steps"])
                 replan_reason = None
 

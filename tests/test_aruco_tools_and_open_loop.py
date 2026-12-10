@@ -1367,3 +1367,130 @@ def test_aruco_tools_plugin_adapter_real_mujoco_pick_and_place() -> None:
             assert wrong_sup.success is False
     finally:
         plugin_stack.close()
+
+
+def test_open_tool_loop_subtask_already_completed_gates_on_independent_verify() -> None:
+    """Role 2 stop('subtask_already_completed') must pass only if physical verify succeeds, else replan cleanly."""
+    # Case A: 0-action claim cannot bypass independent 0-action guard even if physical verify passes
+    plugin_zero = _FakeArucoPlugin()
+    try:
+        plugin_zero.calibrated = True
+        plugin_zero.placed_in_box = True
+        plugin_zero.last_placed_object = "red"
+        client_zero = OpenToolVLMClient(
+            VLMConfig(base_url="https://example.test/v1", model="test-vlm", api_key="sk-test", frame_mode="none"),
+            transport=_six_role_transport(
+                decompose_replies=[_dec_box("red")],
+                tool_plans=[_tp_stop("s1", reason="subtask_already_completed")],
+                mission_verifies=[{"decision": "complete", "reason_code": "all_ok", "summary": "verified"}],
+            ),
+        )
+        res_zero = run_open_tool_loop(
+            instruction="Положи красный кубик в зелёную коробку",
+            client=client_zero,
+            plugin=plugin_zero,
+            limits=OpenToolLimits(max_actions=6, max_pick_attempts=2, max_tool_replans_per_subtask=0, timeout_s=30.0),
+        )
+        assert res_zero.success is False
+        assert res_zero.reason == "unverified_finish"
+    finally:
+        plugin_zero.close()
+
+    # Case B: Role 2 falsely claims subtask_already_completed for s2 before blue->left; controller checks physical verify (fails), replans, and completes!
+    plugin_replan = _FakeArucoPlugin()
+    try:
+        plugin_replan.calibrated = True
+        client_rep = OpenToolVLMClient(
+            VLMConfig(base_url="https://example.test/v1", model="test-vlm", api_key="sk-test", frame_mode="none"),
+            transport=_six_role_transport(
+                decompose_replies=[
+                    _dec_subtasks(
+                        [
+                            {"subtask_id": "s1", "kind": "box", "object_id": "red", "destination": "box", "support_id": None, "description": "red->box"},
+                            {"subtask_id": "s2", "kind": "zone", "object_id": "blue", "destination": "left", "support_id": None, "description": "blue->left"},
+                        ],
+                        reason="ok",
+                    )
+                ],
+                tool_plans=[
+                    _tp([("pick", {"object_id": "red"}, "p"), ("place", {"target_id": "box"}, "pl")], subtask_id="s1"),
+                    _tp_stop("s2", reason="subtask_already_completed"),
+                    _tp([("pick", {"object_id": "blue"}, "p"), ("place_left", {}, "pl")], subtask_id="s2"),
+                ],
+            ),
+        )
+        res_rep = run_open_tool_loop(
+            instruction="Положи красный кубик в коробку и синий влево",
+            client=client_rep,
+            plugin=plugin_replan,
+            limits=OpenToolLimits(max_actions=10, max_pick_attempts=4, timeout_s=30.0),
+        )
+        assert res_rep.success is True
+        assert res_rep.reason == "goal_satisfied"
+    finally:
+        plugin_replan.close()
+
+    # Case C: Role 6 asks continue on s1 even after red->box physically succeeded; Role 2 then returns stop('subtask_already_completed') and independent verify passes s1
+    plugin_verified = _FakeArucoPlugin()
+    try:
+        plugin_verified.calibrated = True
+        client_ver = OpenToolVLMClient(
+            VLMConfig(base_url="https://example.test/v1", model="test-vlm", api_key="sk-test", frame_mode="none"),
+            transport=_six_role_transport(
+                decompose_replies=[_dec_box("red")],
+                tool_plans=[
+                    _tp([("pick", {"object_id": "red"}, "p"), ("place", {"target_id": "box"}, "pl")], subtask_id="s1"),
+                    _tp_stop("s1", reason="subtask_already_completed"),
+                ],
+                subtask_verifies=[
+                    {"decision": "continue", "reason_code": "recheck", "unmet_condition": "recheck box"},
+                ],
+                mission_verifies=[
+                    {"decision": "complete", "reason_code": "all_ok", "summary": "done"},
+                ],
+            ),
+        )
+        res_ver = run_open_tool_loop(
+            instruction="Положи красный кубик в коробку",
+            client=client_ver,
+            plugin=plugin_verified,
+            limits=OpenToolLimits(max_actions=10, max_pick_attempts=4, timeout_s=30.0),
+        )
+        assert res_ver.success is True
+        assert res_ver.reason == "goal_satisfied"
+    finally:
+        plugin_verified.close()
+
+
+@pytest.mark.mujoco
+def test_aruco_box_detection_seeds_5_6_and_front_stack_occlusion() -> None:
+    """Box detector must handle edge-shifted seeds 5 & 6, and verify_stack must handle front occlusion."""
+    from plugins.aruco_tools import ArucoToolsPluginAdapter, find_aruco_tools_root
+
+    try:
+        find_aruco_tools_root()
+    except FileNotFoundError:
+        pytest.skip("so101_ArUco-tools sibling repo not installed")
+
+    for sd in (5, 6):
+        p = ArucoToolsPluginAdapter(seed=sd)
+        try:
+            obs = p._plugin.observe()
+            box = next((o for o in obs.objects if o["id"] == "box"), None)
+            assert box is not None, f"box missing on seed={sd}"
+            assert float(box.get("bbox_fit_residual_px", 99.0)) < 12.0
+        finally:
+            p.close()
+
+    ps = ArucoToolsPluginAdapter(seed=1)
+    try:
+        assert ps.invoke_tool("calibrate", {}).success is True
+        assert ps.invoke_tool("pick", {"object_id": "red"}).success is True
+        st = ps.invoke_tool("stack_cube", {"target_object_id": "green"})
+        assert st.success is True
+        vs = ps.invoke_tool("verify_stack", {"object_id": "red", "support_id": "green"})
+        assert vs.success is True
+        wrong = ps.invoke_tool("verify_stack", {"object_id": "red", "support_id": "blue"})
+        assert wrong.success is False
+    finally:
+        ps.close()
