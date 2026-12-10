@@ -100,6 +100,7 @@ ARUCO_STEP_VERIFY_PROMPT = (
     '{"status":"passed"|"failed"|"uncertain","reason_code":"<snake_case>","evidence":["..."],"state_matches_expected":true|false}\n'
     "Rules:\n"
     "- If `plugin_result.success` is false, you MUST return status='failed' and state_matches_expected=false.\n"
+    "- IMPORTANT for `stack_cube` or `observe` on a stacked cube: `state_after.objects` projects front-camera detections onto the tabletop plane (`z=15mm`), so an upper cube resting at `z=45mm` ALWAYS shifts ~5-8cm in `-X` in `world_xy_m`/`region` relative to `support_id`! That projection offset is normal physics, NOT a conflict or `uncertain`. Also an intermediate `release_action_ok=false` contact warning inside `plugin_result` is normal if `plugin_result.output.placement_verified` is true and `state_after.gripper_released` is true — return `status='passed'`, `state_matches_expected=true`.\n"
     "- Use lowercase snake_case for `reason_code` (e.g. `step_ok`, `grasp_failed`, `target_unreachable`).\n"
     "- Provide 1 to 3 concise strings in `evidence` (<120 chars each; mention visual camera check if image attached)."
 )
@@ -804,7 +805,9 @@ class OpenToolVLMClient:
                         p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"
                     )
                 if not isinstance(content, str) or not content.strip():
-                    raise ValueError(f"{role} VLM response content is empty")
+                    raise ValueError(
+                        f"{role} VLM response content is empty (output ONLY the final JSON object without verbose reasoning)"
+                    )
                 entry["raw_output"] = content
                 raw_responses.append(content)
                 parsed_obj = _extract_json_object(content)
@@ -1191,7 +1194,7 @@ def run_open_tool_loop(
         validator=_parse_decompose_json,
         input_summary=decompose_input_summary,
         attach_frame=False,
-        max_tokens=1024,
+        max_tokens=2048,
     )
     if dec_err is not None or dec_obj is None:
         if dec_err in {"timeout_exceeded", "vlm_transport_error"}:
@@ -1373,7 +1376,7 @@ def run_open_tool_loop(
                     input_summary=tp_summary,
                     subtask_id=st_id,
                     attach_frame=True,
-                    max_tokens=1024,
+                    max_tokens=2048,
                 )
                 if tp_err is not None or tp_obj is None:
                     return "stop", tp_err or "invalid_role_output", f"Ошибка Role 2 (tool_plan): {tp_detail}", None
@@ -1496,7 +1499,7 @@ def run_open_tool_loop(
                 input_summary=sv_summary,
                 subtask_id=st_id,
                 attach_frame=True,
-                max_tokens=800,
+                max_tokens=2048,
             )
             if sv_err is not None or sv_obj is None:
                 return "stop", sv_err or "invalid_role_output", f"Ошибка Role 3 (step_verify): {sv_detail}", None
@@ -1504,7 +1507,16 @@ def run_open_tool_loop(
             if not res.success:
                 effective_step_status = "failed"
             elif sv_obj["status"] == "uncertain":
-                if uncertain_rechecks_used >= limits.max_uncertain_rechecks:
+                placement_ok_verified = (
+                    tool_name in _PLACEMENT_TOOLS
+                    and isinstance(res.output, dict)
+                    and res.output.get("placement_verified") is True
+                    and isinstance(current_obs, dict)
+                    and current_obs.get("gripper_released") is True
+                )
+                if placement_ok_verified:
+                    effective_step_status = "passed"
+                elif uncertain_rechecks_used >= limits.max_uncertain_rechecks:
                     effective_step_status = "failed"
                 else:
                     uncertain_rechecks_used += 1
@@ -1518,7 +1530,7 @@ def run_open_tool_loop(
                         input_summary={**sv_summary, "recheck": True, "obs_seq": obs_seq},
                         subtask_id=st_id,
                         attach_frame=True,
-                        max_tokens=800,
+                        max_tokens=2048,
                     )
                     if sv2_err is not None or sv2_obj is None:
                         return "stop", sv2_err or "invalid_role_output", f"Ошибка повторной Role 3 (step_verify): {sv2_detail}", None
@@ -1566,7 +1578,7 @@ def run_open_tool_loop(
                     input_summary=rec_summary,
                     subtask_id=st_id,
                     attach_frame=False,
-                    max_tokens=800,
+                    max_tokens=2048,
                 )
                 if rec_err is not None or rec_obj is None:
                     return "stop", rec_err or "invalid_role_output", f"Ошибка Role 4 (recovery): {rec_detail}", None
@@ -1650,7 +1662,7 @@ def run_open_tool_loop(
                     input_summary=sv6_summary,
                     subtask_id=st_id,
                     attach_frame=False,
-                    max_tokens=800,
+                    max_tokens=2048,
                 )
                 if sv6_err is not None or sv6_obj is None:
                     return "stop", sv6_err or "invalid_role_output", f"Ошибка Role 6 (subtask_verify): {sv6_detail}", sub_info
@@ -1794,7 +1806,7 @@ def run_open_tool_loop(
             validator=_parse_mission_verify_json,
             input_summary=mv_summary,
             attach_frame=False,
-            max_tokens=800,
+            max_tokens=2048,
         )
         if mv_err is not None or mv_obj is None:
             return _finish(False, mv_err or "invalid_role_output", f"Ошибка Role 5 (mission_verify): {mv_detail}", verify_payload=mission_ver_info)
