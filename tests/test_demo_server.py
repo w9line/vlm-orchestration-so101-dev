@@ -281,7 +281,6 @@ def test_demo_server_realtime_mujoco_streams_live_frames_and_phases() -> None:
         srv.server_close()
 
 
-
 def test_local_env_loads_model_settings_and_preserves_console_alias(tmp_path, monkeypatch):
     for name in demo_server._LOCAL_ENV_NAMES:
         monkeypatch.delenv(name, raising=False)
@@ -458,6 +457,68 @@ def test_demo_server_vlm_roles_hides_runtime_api_key_and_streams_role_events(
         assert events[-1]["pick_attempts"] == 4
         assert events[-1]["vlm_stats"]["http_requests"] == len(seen_auth_headers)
         assert events[-1]["vlm_stats"]["cost_known"] is True
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.mujoco
+def test_aruco_side_view_cameras_and_fullscreen_ui() -> None:
+    """Side view cameras left/right stream in preview/UI without altering CAMERAS or VLM frame_mode."""
+    from plugins.aruco_tools import ArucoToolsPluginAdapter, find_aruco_tools_root
+
+    try:
+        find_aruco_tools_root()
+    except FileNotFoundError:
+        pytest.skip("so101_ArUco-tools sibling repo not installed")
+
+    plugin = ArucoToolsPluginAdapter(seed=0)
+    import robovlm.sim_so101 as sim_mod
+
+    assert sim_mod.CAMERAS == {"scene": "front", "wrist": "wrist_cam"}
+    assert sim_mod.VIEW_CAMERAS == {"left": "side_left", "right": "side_right"}
+    try:
+        for cam in ("front", "wrist", "left", "right"):
+            res = plugin.invoke_tool("get_frame", {"camera": cam})
+            assert res.success is True, f"get_frame({cam}) failed: {res.error}"
+            assert res.output["width"] > 0 and res.output["height"] > 0
+        # Marker calibration + observe remain 100% functional on front/wrist only
+        assert plugin.invoke_tool("calibrate", {}).success is True
+        obs = plugin.invoke_tool("observe", {})
+        assert obs.success is True and len(obs.output["objects"]) >= 4
+    finally:
+        plugin.close()
+
+    srv = create_server(host="127.0.0.1", port=0, default_backend="aruco")
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    port = srv.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    try:
+        with urllib.request.urlopen(f"{base}/", timeout=5.0) as resp:
+            html = resp.read().decode("utf-8")
+            for marker in ("frontCamImg", "wristCamImg", "leftCamImg", "rightCamImg", "camFullscreenOverlay", "btnFullscreenAll"):
+                assert marker in html
+
+        for cam in ("front", "wrist", "left", "right"):
+            with urllib.request.urlopen(f"{base}/api/preview?seed=0&backend=aruco&camera={cam}", timeout=10.0) as resp:
+                png = resp.read()
+                assert resp.status == 200
+                assert png.startswith(b"\x89PNG\r\n\x1a\n")
+
+        with urllib.request.urlopen(f"{base}/api/preview_state?seed=0&backend=aruco", timeout=10.0) as resp:
+            st = json.loads(resp.read().decode("utf-8"))
+            assert st["cameras"] == ["front", "left", "right", "wrist"]
+
+        # View-only side cameras must never be accepted as VLM frame_mode
+        code, err = _http_json(
+            f"{base}/api/runs",
+            method="POST",
+            body={"instruction": "test", "frame_mode": "left", "api_key": "sk-dummy"},
+        )
+        assert code == 400
+        assert err["error"] == "invalid_request"
+        assert "frame_mode" in json.dumps(err)
     finally:
         srv.shutdown()
         srv.server_close()

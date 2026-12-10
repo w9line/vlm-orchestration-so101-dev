@@ -151,12 +151,38 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
+      gap: 6px;
       padding: 6px 10px;
       font-size: 12px;
       font-family: var(--mono);
       color: var(--muted);
       background: var(--panel-2);
       border-bottom: 1px solid var(--border);
+    }
+
+    .cam-label-right {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      margin-left: auto;
+    }
+
+    .cam-fs-btn {
+      background: transparent;
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 6px;
+      padding: 2px 7px;
+      font-size: 12px;
+      line-height: 1.2;
+      cursor: pointer;
+      transition: background 0.12s, border-color 0.12s;
+    }
+
+    .cam-fs-btn:hover {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: #bcd7ff;
     }
 
     .cam-frame-wrap {
@@ -166,6 +192,7 @@
       display: flex;
       align-items: center;
       justify-content: center;
+      cursor: zoom-in;
     }
 
     .cam-frame-wrap img {
@@ -180,6 +207,145 @@
       font-size: 12px;
       text-align: center;
       padding: 12px;
+    }
+
+    /* Fullscreen camera viewer overlay */
+    .cam-fs-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 9999;
+      background: #05070c;
+      display: none;
+      flex-direction: column;
+      padding: 12px 16px;
+      gap: 10px;
+    }
+
+    .cam-fs-overlay.open {
+      display: flex;
+    }
+
+    .cam-fs-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px 12px;
+    }
+
+    .cam-fs-tabs {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .cam-fs-tab {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      border-radius: 8px;
+      padding: 5px 10px;
+      font-size: 12px;
+      font-family: var(--mono);
+      cursor: pointer;
+    }
+
+    .cam-fs-tab.active {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: #d7e7ff;
+      font-weight: 600;
+    }
+
+    .cam-fs-close {
+      background: rgba(255, 92, 108, 0.16);
+      border: 1px solid rgba(255, 92, 108, 0.45);
+      color: #ff9ba5;
+      border-radius: 8px;
+      padding: 5px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .cam-fs-close:hover {
+      background: rgba(255, 92, 108, 0.28);
+    }
+
+    .cam-fs-stage {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #070a0f;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+      padding: 8px;
+    }
+
+    .cam-fs-single {
+      width: 100%;
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .cam-fs-single img {
+      max-width: 100%;
+      max-height: 100%;
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+    }
+
+    .cam-fs-grid {
+      width: 100%;
+      height: 100%;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      grid-template-rows: 1fr 1fr;
+      gap: 10px;
+    }
+
+    .cam-fs-tile {
+      position: relative;
+      background: #04060a;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: zoom-in;
+      min-height: 0;
+    }
+
+    .cam-fs-tile img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+    }
+
+    .cam-fs-tile-tag {
+      position: absolute;
+      top: 8px;
+      left: 10px;
+      background: rgba(11, 14, 20, 0.82);
+      border: 1px solid var(--border);
+      color: var(--text);
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 6px;
+      pointer-events: none;
     }
 
     .player-bar {
@@ -562,8 +728,9 @@
     <section>
       <div class="card">
         <div class="card-header">
-          <h2 class="card-title">Живой поток MuJoCo · Front &amp; Wrist</h2>
-          <div style="display:flex; gap:8px; align-items:center;">
+          <h2 class="card-title">Живой поток MuJoCo · 4 камеры</h2>
+          <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+            <button type="button" class="cam-fs-btn" id="btnFullscreenAll" title="Развернуть все 4 камеры на весь экран">⛶ Все 4 камеры</button>
             <span class="pill accent" id="frameModeBadge">Live · 1.0×</span>
           </div>
         </div>
@@ -571,23 +738,57 @@
         <div class="cameras-grid">
           <div class="cam-box">
             <div class="cam-label">
-              <span>CAM · FRONT (Live)</span>
-              <span id="frontSeqLabel">seed=0</span>
+              <span>CAM · FRONT (ArUco + VLM)</span>
+              <span class="cam-label-right">
+                <span id="frontSeqLabel">seed=0</span>
+                <button type="button" class="cam-fs-btn" data-cam-fs="front" title="На весь экран">⛶</button>
+              </span>
             </div>
-            <div class="cam-frame-wrap">
-              <img id="frontCamImg" alt="Front MuJoCo camera" />
-              <div class="cam-placeholder" id="frontPlaceholder" style="display:none;">Кадр недоступен</div>
+            <div class="cam-frame-wrap" data-cam-dbl="front" title="Двойной клик — на весь экран">
+              <img id="frontCamImg" alt="Front MuJoCo camera" style="display:none;" />
+              <div class="cam-placeholder" id="frontPlaceholder">Загрузка кадра…</div>
             </div>
           </div>
 
           <div class="cam-box">
             <div class="cam-label">
-              <span>CAM · WRIST (Live)</span>
-              <span id="wristSeqLabel">seed=0</span>
+              <span>CAM · WRIST (Захват + Verify)</span>
+              <span class="cam-label-right">
+                <span id="wristSeqLabel">seed=0</span>
+                <button type="button" class="cam-fs-btn" data-cam-fs="wrist" title="На весь экран">⛶</button>
+              </span>
             </div>
-            <div class="cam-frame-wrap">
-              <img id="wristCamImg" alt="Wrist MuJoCo camera" />
-              <div class="cam-placeholder" id="wristPlaceholder" style="display:none;">Кадр недоступен</div>
+            <div class="cam-frame-wrap" data-cam-dbl="wrist" title="Двойной клик — на весь экран">
+              <img id="wristCamImg" alt="Wrist MuJoCo camera" style="display:none;" />
+              <div class="cam-placeholder" id="wristPlaceholder">Загрузка кадра…</div>
+            </div>
+          </div>
+
+          <div class="cam-box">
+            <div class="cam-label">
+              <span>CAM · LEFT (Обзор · без VLM)</span>
+              <span class="cam-label-right">
+                <span id="leftSeqLabel">seed=0</span>
+                <button type="button" class="cam-fs-btn" data-cam-fs="left" title="На весь экран">⛶</button>
+              </span>
+            </div>
+            <div class="cam-frame-wrap" data-cam-dbl="left" title="Двойной клик — на весь экран">
+              <img id="leftCamImg" alt="Left side MuJoCo camera" style="display:none;" />
+              <div class="cam-placeholder" id="leftPlaceholder">Загрузка кадра…</div>
+            </div>
+          </div>
+
+          <div class="cam-box">
+            <div class="cam-label">
+              <span>CAM · RIGHT (Обзор · без VLM)</span>
+              <span class="cam-label-right">
+                <span id="rightSeqLabel">seed=0</span>
+                <button type="button" class="cam-fs-btn" data-cam-fs="right" title="На весь экран">⛶</button>
+              </span>
+            </div>
+            <div class="cam-frame-wrap" data-cam-dbl="right" title="Двойной клик — на весь экран">
+              <img id="rightCamImg" alt="Right side MuJoCo camera" style="display:none;" />
+              <div class="cam-placeholder" id="rightPlaceholder">Загрузка кадра…</div>
             </div>
           </div>
         </div>
@@ -851,6 +1052,46 @@
     </section>
   </main>
 
+  <!-- Полноэкранный режим камер MuJoCo -->
+  <div class="cam-fs-overlay" id="camFullscreenOverlay" aria-hidden="true">
+    <div class="cam-fs-bar">
+      <div class="cam-fs-tabs" id="fsModeTabs">
+        <button type="button" class="cam-fs-tab" data-fs-mode="grid">⊞ Все 4 камеры</button>
+        <button type="button" class="cam-fs-tab" data-fs-mode="front">CAM · FRONT (ArUco + VLM)</button>
+        <button type="button" class="cam-fs-tab" data-fs-mode="wrist">CAM · WRIST (Verify)</button>
+        <button type="button" class="cam-fs-tab" data-fs-mode="left">CAM · LEFT (Обзор)</button>
+        <button type="button" class="cam-fs-tab" data-fs-mode="right">CAM · RIGHT (Обзор)</button>
+      </div>
+      <div style="display:flex; gap:8px; align-items:center;">
+        <span class="pill accent" id="fsStatusPill">Live</span>
+        <button type="button" class="cam-fs-close" id="btnCloseFullscreen">✕ Выход (Esc)</button>
+      </div>
+    </div>
+    <div class="cam-fs-stage">
+      <div class="cam-fs-single" id="fsSingleWrap" style="display:none;">
+        <img id="fsSingleImg" alt="Fullscreen camera view" />
+      </div>
+      <div class="cam-fs-grid" id="fsGridWrap" style="display:none;">
+        <div class="cam-fs-tile" data-fs-pick="front" title="Кликните для увеличения CAM · FRONT">
+          <img id="fsGridImg_front" alt="Front camera" />
+          <span class="cam-fs-tile-tag">CAM · FRONT (ArUco + VLM)</span>
+        </div>
+        <div class="cam-fs-tile" data-fs-pick="wrist" title="Кликните для увеличения CAM · WRIST">
+          <img id="fsGridImg_wrist" alt="Wrist camera" />
+          <span class="cam-fs-tile-tag">CAM · WRIST (Verify)</span>
+        </div>
+        <div class="cam-fs-tile" data-fs-pick="left" title="Кликните для увеличения CAM · LEFT">
+          <img id="fsGridImg_left" alt="Left camera" />
+          <span class="cam-fs-tile-tag">CAM · LEFT (Обзор)</span>
+        </div>
+        <div class="cam-fs-tile" data-fs-pick="right" title="Кликните для увеличения CAM · RIGHT">
+          <img id="fsGridImg_right" alt="Right camera" />
+          <span class="cam-fs-tile-tag">CAM · RIGHT (Обзор)</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <script>
     (() => {
       const $ = (id) => document.getElementById(id);
@@ -969,11 +1210,15 @@
         });
       }
 
-      // Smooth double-buffered loader for live front & wrist cameras
+      // Smooth double-buffered loader for live 4 cameras (front, wrist, left, right)
+      const ALL_CAMERAS = ["front", "wrist", "left", "right"];
       const camLoaders = {
-        front: { loading: false, pendingUrl: null, pendingLabel: null },
-        wrist: { loading: false, pendingUrl: null, pendingLabel: null },
+        front: { loading: false, pendingUrl: null, pendingLabel: null, currentUrl: null },
+        wrist: { loading: false, pendingUrl: null, pendingLabel: null, currentUrl: null },
+        left: { loading: false, pendingUrl: null, pendingLabel: null, currentUrl: null },
+        right: { loading: false, pendingUrl: null, pendingLabel: null, currentUrl: null },
       };
+      let fullscreenMode = null; // null | "grid" | "front" | "wrist" | "left" | "right"
 
       const visitedStages = new Set();
 
@@ -1076,22 +1321,131 @@
         }
       }
 
+      function syncFullscreenOverlay() {
+        const overlay = $("camFullscreenOverlay");
+        if (!overlay) return;
+        const isOpen = Boolean(fullscreenMode);
+        overlay.classList.toggle("open", isOpen);
+        overlay.setAttribute("aria-hidden", isOpen ? "false" : "true");
+        if (!isOpen) return;
+
+        document.querySelectorAll("#fsModeTabs .cam-fs-tab").forEach((btn) => {
+          btn.classList.toggle("active", btn.dataset.fsMode === fullscreenMode);
+        });
+        $("fsStatusPill").textContent = $("frameModeBadge").textContent || "Live";
+
+        const singleWrap = $("fsSingleWrap");
+        const gridWrap = $("fsGridWrap");
+        if (fullscreenMode === "grid") {
+          singleWrap.style.display = "none";
+          gridWrap.style.display = "grid";
+          ALL_CAMERAS.forEach((c) => {
+            const gImg = $(`fsGridImg_${c}`);
+            if (gImg && camLoaders[c]?.currentUrl) {
+              gImg.src = camLoaders[c].currentUrl;
+            }
+          });
+        } else {
+          gridWrap.style.display = "none";
+          singleWrap.style.display = "flex";
+          const sImg = $("fsSingleImg");
+          if (sImg && camLoaders[fullscreenMode]?.currentUrl) {
+            sImg.src = camLoaders[fullscreenMode].currentUrl;
+          }
+        }
+      }
+
+      function openCameraFullscreen(mode) {
+        fullscreenMode = mode || "grid";
+        syncFullscreenOverlay();
+        const el = $("camFullscreenOverlay");
+        if (el && el.requestFullscreen && !document.fullscreenElement) {
+          el.requestFullscreen().catch(() => {});
+        }
+      }
+
+      function closeCameraFullscreen() {
+        fullscreenMode = null;
+        syncFullscreenOverlay();
+        if (document.fullscreenElement && document.exitFullscreen) {
+          document.exitFullscreen().catch(() => {});
+        }
+      }
+
+      document.querySelectorAll("[data-cam-fs]").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          openCameraFullscreen(btn.dataset.camFs || "grid");
+        });
+      });
+      document.querySelectorAll("[data-cam-dbl]").forEach((wrap) => {
+        wrap.addEventListener("dblclick", () => {
+          openCameraFullscreen(wrap.dataset.camDbl || "grid");
+        });
+      });
+      if ($("btnFullscreenAll")) {
+        $("btnFullscreenAll").addEventListener("click", () => openCameraFullscreen("grid"));
+      }
+      if ($("btnCloseFullscreen")) {
+        $("btnCloseFullscreen").addEventListener("click", closeCameraFullscreen);
+      }
+      document.querySelectorAll("#fsModeTabs .cam-fs-tab").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          fullscreenMode = btn.dataset.fsMode || "grid";
+          syncFullscreenOverlay();
+        });
+      });
+      document.querySelectorAll("[data-fs-pick]").forEach((tile) => {
+        tile.addEventListener("click", () => {
+          fullscreenMode = tile.dataset.fsPick || "grid";
+          syncFullscreenOverlay();
+        });
+      });
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && fullscreenMode) {
+          closeCameraFullscreen();
+        }
+      });
+      document.addEventListener("fullscreenchange", () => {
+        if (!document.fullscreenElement && fullscreenMode) {
+          fullscreenMode = null;
+          syncFullscreenOverlay();
+        }
+      });
+
+      function camEls(cam) {
+        return {
+          imgEl: $(`${cam}CamImg`),
+          phEl: $(`${cam}Placeholder`),
+          lblEl: $(`${cam}SeqLabel`),
+        };
+      }
+
       function loadCamSmooth(cam, url, label) {
-        const imgEl = $(cam === "front" ? "frontCamImg" : "wristCamImg");
-        const phEl = $(cam === "front" ? "frontPlaceholder" : "wristPlaceholder");
-        const lblEl = $(cam === "front" ? "frontSeqLabel" : "wristSeqLabel");
+        const loader = camLoaders[cam];
+        if (!loader) return;
+        const { imgEl, phEl, lblEl } = camEls(cam);
+        if (!imgEl || !phEl || !lblEl) return;
 
         if (!url) {
+          loader.pendingUrl = null;
+          loader.currentUrl = null;
           imgEl.style.display = "none";
           phEl.style.display = "block";
+          phEl.textContent = label || "Кадр недоступен";
           lblEl.textContent = label || "—";
           return;
         }
 
-        phEl.style.display = "none";
-        imgEl.style.display = "block";
+        const applyUrlToFullscreen = (readyUrl) => {
+          const gImg = $(`fsGridImg_${cam}`);
+          if (gImg) gImg.src = readyUrl;
+          if (fullscreenMode === cam) {
+            const sImg = $("fsSingleImg");
+            if (sImg) sImg.src = readyUrl;
+          }
+        };
 
-        const loader = camLoaders[cam];
         if (loader.loading) {
           loader.pendingUrl = url;
           loader.pendingLabel = label;
@@ -1101,8 +1455,12 @@
         loader.loading = true;
         const pre = new Image();
         pre.onload = () => {
+          loader.currentUrl = url;
           imgEl.src = url;
+          phEl.style.display = "none";
+          imgEl.style.display = "block";
           lblEl.textContent = label;
+          applyUrlToFullscreen(url);
           loader.loading = false;
           if (loader.pendingUrl) {
             const nextUrl = loader.pendingUrl;
@@ -1113,6 +1471,11 @@
           }
         };
         pre.onerror = () => {
+          if (!loader.currentUrl) {
+            imgEl.style.display = "none";
+            phEl.style.display = "block";
+            phEl.textContent = "Кадр недоступен";
+          }
           loader.loading = false;
           if (loader.pendingUrl) {
             const nextUrl = loader.pendingUrl;
@@ -1125,9 +1488,11 @@
         pre.src = url;
       }
 
-      function showFrameImages(frontUrl, wristUrl, label) {
-        loadCamSmooth("front", frontUrl, label);
-        loadCamSmooth("wrist", wristUrl, label);
+      function showFrameImages(urlsByCam, label) {
+        ALL_CAMERAS.forEach((cam) => {
+          const url = urlsByCam && urlsByCam[cam] ? urlsByCam[cam] : null;
+          loadCamSmooth(cam, url, url ? label : "только ArUco");
+        });
       }
 
       function updateVlmMeters() {
@@ -1144,13 +1509,18 @@
         const backend = $("backendSelect").value || "aruco";
         const stamp = Date.now();
         const backendLabel = backend === "aruco" ? "ArUco Tools" : "MuJoCo Oracle";
+        const urls = {
+          front: `/api/preview?seed=${seed}&backend=${encodeURIComponent(backend)}&camera=front&t=${stamp}`,
+          wrist: `/api/preview?seed=${seed}&backend=${encodeURIComponent(backend)}&camera=wrist&t=${stamp}`,
+          left: backend === "aruco" ? `/api/preview?seed=${seed}&backend=${encodeURIComponent(backend)}&camera=left&t=${stamp}` : null,
+          right: backend === "aruco" ? `/api/preview?seed=${seed}&backend=${encodeURIComponent(backend)}&camera=right&t=${stamp}` : null,
+        };
 
-        showFrameImages(
-          `/api/preview?seed=${seed}&backend=${encodeURIComponent(backend)}&camera=front&t=${stamp}`,
-          `/api/preview?seed=${seed}&backend=${encodeURIComponent(backend)}&camera=wrist&t=${stamp}`,
-          `preview ${backend} seed=${seed}`
-        );
+        showFrameImages(urls, `preview ${backend} seed=${seed}`);
         $("frameModeBadge").textContent = `Preview · ${backendLabel}`;
+        if ($("fsStatusPill") && fullscreenMode) {
+          $("fsStatusPill").textContent = $("frameModeBadge").textContent;
+        }
 
         fetch(`/api/preview_state?seed=${seed}&backend=${encodeURIComponent(backend)}`)
           .then((r) => (r.ok ? r.json() : null))
@@ -1163,15 +1533,19 @@
           .catch(() => {});
       }
 
-      function showLiveFrame(runId, seq, simTime, label) {
+      function showLiveFrame(runId, seq, simTime, label, cameras) {
         if (!runId || seq === null || seq === undefined) return;
         const tStr = simTime !== undefined && simTime !== null ? `t=${Number(simTime).toFixed(2)}s` : `seq=${seq}`;
-        showFrameImages(
-          `/api/runs/${runId}/frame/front?seq=${seq}`,
-          `/api/runs/${runId}/frame/wrist?seq=${seq}`,
-          `Live · ${tStr}`
-        );
+        const camList = Array.isArray(cameras) && cameras.length ? cameras : ALL_CAMERAS;
+        const urls = {};
+        camList.forEach((cam) => {
+          urls[cam] = `/api/runs/${runId}/frame/${cam}?seq=${seq}`;
+        });
+        showFrameImages(urls, `Live · ${tStr}`);
         $("frameModeBadge").textContent = `Live · ${tStr} · ${label}`;
+        if ($("fsStatusPill") && fullscreenMode) {
+          $("fsStatusPill").textContent = $("frameModeBadge").textContent;
+        }
       }
 
       function renderObservation(obs, obsSeq) {
@@ -1439,7 +1813,7 @@
             $("telSimTime").textContent = `${Number(tVal).toFixed(2)} s`;
           }
           const lbl = ev.tool ? `шаг ${ev.step}: ${ev.tool}` : "движение";
-          showLiveFrame(ev.run_id, ev.frame_seq, tVal, lbl);
+          showLiveFrame(ev.run_id, ev.frame_seq, tVal, lbl, ev.cameras);
           return;
         }
 
@@ -1548,7 +1922,7 @@
           const label = et === "goal_resolved" ? "init" :
                         et === "step" ? `${ev.tool_call?.tool || "step"}` :
                         et;
-          showLiveFrame(ev.run_id, ev.frame_seq, ev.observation?.sim_time_s, label);
+          showLiveFrame(ev.run_id, ev.frame_seq, ev.observation?.sim_time_s, label, ev.cameras);
         }
 
         if (et === "final") {

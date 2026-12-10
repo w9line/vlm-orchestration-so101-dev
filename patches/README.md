@@ -1,6 +1,6 @@
 # Патчи для `w9line/so101_ArUco-tools`
 
-## `so101_aruco_fixes_5b65d35.patch` (актуальный полный патч поверх 5-веточной сборки `dbdc472`)
+## `so101_aruco_fixes_da1a69b.patch` (актуальный полный патч поверх 5-веточной сборки `dbdc472`)
 Включает все исправления физики и RGB-верификации (без чтения ground-truth из MuJoCo):
 1. **Перенос без выпадения кубика:** убран баг `preserve_orientation=True` из экспериментальной ветки `29a0880`, плюс в `_move_pinch_to` сохраняется активный прижимной `ctrl` губок во время удержания кубика (исправляет ослабление захвата при переносе в дальнюю правую зону).
 2. **Ближние к базе слоты (`x < 0.20m`) и выход из `HOME`:** перед спуском на ближний кубик рука предварительно выходит вперёд на `[0.24, y, pre_z + 0.01]` в прямую кинематическую ветвь без коллизии плеча.
@@ -10,6 +10,8 @@
 6. **Укладка стопкой (`stack_cube → verify_stack`):** делегирование `stack_cube` в `_place_on_cube`, правильная высота `release_z_m`, 1-шаговый `wrist` RGB visual servoing, проекция верхнего кубика на плоскость второго слоя (`z ≈ 45 mm`) и межкадровая проверка стабильности.
 7. **2+ кубика в зелёной коробке и внешний `verify_placement`:** `_place("box")` проверяет по `wrist`-камере уже лежащие внутри коробки кубики и при необходимости укладывает следующий в свободный угол коробки (`±22 mm`) с внутренним окном `safe_half_extent_m = [0.038, 0.038]` и позой обзора `[bx - 0.015, by, 0.15]`, а `verify_placement` поддерживает опциональный `object_id` и сам наводится над коробкой при проверке многошаговых миссий.
 
+12. **2 дополнительные обзорные камеры по бокам (`side_left`, `side_right`):** добавлены в `_add_view_cameras(spec)` только для визуального потока в стенде (`VIEW_CAMERAS`); словарь `CAMERAS` и вся калибровка/детект ArUco-меток, `observe` и VLM остаются строго на `front` и `wrist`.
+
 ## Воспроизводимая сборка симулятора на другом ноутбуке
 ```bash
 git clone https://github.com/w9line/so101_ArUco-tools.git ../so101_ArUco-tools
@@ -18,7 +20,7 @@ git checkout -B local/combined-aruco-v2 b3d209e7e6f55a31d71bc268ddbeab084d352d29
 git merge --no-edit fa269ad480d3a0de86987c6faa4c0744ea87bfd7
 git merge --no-edit f9451945317a96e7e273a38879d10ea5ec851722
 git merge --no-edit 29a0880cf15a308ebf051603c6c74278a8783c60
-git apply ../vlm-orchestration-so101-dev/patches/so101_aruco_fixes_5b65d35.patch
+git apply ../vlm-orchestration-so101-dev/patches/so101_aruco_fixes_da1a69b.patch
 ```
 
 ## Запуск живого стенда

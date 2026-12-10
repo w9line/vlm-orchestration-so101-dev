@@ -46,7 +46,7 @@ from orchestrator.workflow import run_workflow
 
 _INDEX_HTML_PATH = Path(__file__).with_name("index.html")
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
-_VALID_CAMERAS = ("front", "wrist")
+_VALID_CAMERAS = ("front", "wrist", "left", "right")
 _VALID_PLANNER_MODES = ("vlm_open_tools", "vlm_roles", "vlm", "deterministic")
 _VALID_FAULT_MODES = ("none", "grasp_failed", "object_lost")
 _VALID_FRAME_MODES = ("none", "front", "wrist")

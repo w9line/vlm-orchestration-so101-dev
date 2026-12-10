@@ -289,10 +289,10 @@ class ArucoToolsPluginAdapter:
         specs.append(
             ToolSpec(
                 name="get_frame",
-                description="Capture raw RGB frame from 'front' or 'wrist' MuJoCo camera.",
+                description="Capture raw RGB frame from 'front', 'wrist', 'left', or 'right' MuJoCo camera.",
                 input_schema={
                     "type": "object",
-                    "properties": {"camera": {"type": "string", "enum": ["front", "wrist"]}},
+                    "properties": {"camera": {"type": "string", "enum": ["front", "wrist", "left", "right"]}},
                     "required": ["camera"],
                     "additionalProperties": False,
                 },
@@ -306,16 +306,21 @@ class ArucoToolsPluginAdapter:
 
         if name == "get_frame":
             cam = args.get("camera")
-            if cam not in {"front", "wrist"}:
+            role_map = {"front": "scene", "wrist": "wrist", "left": "left", "right": "right"}
+            if cam not in role_map:
                 return ToolResult(
                     action_id="frame-invalid",
                     tool="get_frame",
                     success=False,
                     status="failed",
                     duration_ms=0.0,
-                    error=ErrorInfo(code="INVALID_ARGUMENT", message="camera must be 'front' or 'wrist'", retryable=False),
+                    error=ErrorInfo(
+                        code="INVALID_ARGUMENT",
+                        message="camera must be one of 'front', 'wrist', 'left', 'right'",
+                        retryable=False,
+                    ),
                 )
-            role = "scene" if cam == "front" else "wrist"
+            role = role_map[cam]
             try:
                 rgb = self._plugin.sim.render(role)
                 h, w = int(rgb.shape[0]), int(rgb.shape[1])
